@@ -311,8 +311,9 @@ class HybridEnsembleAIEngine:
                 with open(AI_DATASET_FILE, "a", newline="", encoding="utf-8") as f:
                     csv.writer(f).writerows(resolved_rows)
                 self.samples_count += len(resolved_rows)
-            except Exception:
-                pass
+                log("AI_DATA", f"📥 تم حفظ +{len(resolved_rows)} عينة تدريب جديدة (الإجمالي: {self.samples_count})")
+            except Exception as e:
+                log("AI_DATA_ERR", f"فشل حفظ العينة: {e}")
 
     def train_model_now(self) -> tuple[bool, str]:
         if not os.path.exists(AI_DATASET_FILE):
@@ -378,7 +379,7 @@ class HybridEnsembleAIEngine:
         win = self.tick_windows[asset]
         win.append((now_ts, price))
 
-        if len(win) < 40:
+        if len(win) < 20:
             return None, 0.0, "", {}
 
         prices = [p for _, p in win]
@@ -427,11 +428,11 @@ class HybridEnsembleAIEngine:
 
         p_prev1, p_prev2 = prices[-2], prices[-3]
 
-        # 1) التقاط الفرص المرشحة (عتبة متوازنة تسمح بجمع العينات بسرعة في الخلفية)
-        if z_score >= 1.65 and rsi_live >= 66.0 and price < p_prev1:
+        # 1) التقاط الفرص المرشحة في الخلفية (عتبة مرنة تضمن جمع العينات من التيكات الحية)
+        if z_score >= 1.25 and rsi_live >= 58.0:
             direction = "put"
             wick_reject = upper_wick_ratio
-        elif z_score <= -1.65 and rsi_live <= 34.0 and price > p_prev1:
+        elif z_score <= -1.25 and rsi_live <= 42.0:
             direction = "call"
             wick_reject = lower_wick_ratio
         else:
@@ -604,6 +605,8 @@ class AboodControlBot:
         self.global_step_index = 0
         self.pending_martingale_steps = []
 
+        self.last_ai_diag_ts = 0.0
+        self.ticks_received_counter = 0
         self.stats_date = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
         self.daily_records = []
         self.total_turnover = 0.0
@@ -1204,11 +1207,15 @@ class AboodControlBot:
     async def subscribe_all_eligible_pairs(self):
         if not self.ws or not self.authenticated:
             return
+        added = 0
         for pair in self.get_active_scan_pairs():
             eligible, _ = self.is_pair_eligible(pair)
-            if eligible and pair not in self.subscribed_pairs:
+            if (eligible or not self.payouts) and pair not in self.subscribed_pairs:
                 await self.ensure_subscribed(pair)
+                added += 1
                 await asyncio.sleep(0.02)
+        if added > 0:
+            log("AI_SUB", f"📡 تم الاشتراك في {added} زوج لمراقبة التيكات الحية (الإجمالي: {len(self.subscribed_pairs)})")
 
     def switch_pair_keep_global(self, reason: str):
         log("MODE", f"تغيير الزوج مع استمرار التدبيل العام ({self.global_step_index + 1}/{self.global_steps}) — {reason}")
@@ -2314,7 +2321,7 @@ class AboodControlBot:
     # تشغيل الاستراتيجيات الثلاث على السوق الحي
     # ==========================================
     async def process_realtime_tick_strategies(self, asset: str, price: float, now_ts: float):
-        if asset not in self.get_active_scan_pairs() or not self.is_pair_eligible(asset)[0]:
+        if self.payouts and not self.is_pair_eligible(asset)[0]:
             return
 
         pair_candles = self.candles.get(asset, {})
@@ -2428,8 +2435,12 @@ class AboodControlBot:
             for item in data:
                 if isinstance(item, list) and len(item) >= 3:
                     asset, ts, price = str(item[0]), item[1], float(item[2])
+                    self.ticks_received_counter += 1
                     self.update_candle_from_tick(asset, ts, price)
                     await self.process_realtime_tick_strategies(asset, price, self.get_server_now())
+                    if self.strategy_mode == "AI" and (time.time() - self.last_ai_diag_ts) >= 30.0:
+                        self.last_ai_diag_ts = time.time()
+                        log("AI_DIAG", f"تيكات مستلمة: {self.ticks_received_counter} | أزواج متتبعة: {len(self.ai_scorer.tick_windows)} | قيد التقييم: {len(self.ai_scorer.pending_samples)} | محفوظة: {self.ai_scorer.samples_count}")
                     if self.strategy_mode == "CHESS":
                         await self.process_market_logic(asset)
         elif isinstance(data, dict):
