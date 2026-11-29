@@ -672,6 +672,10 @@ class AboodControlBot:
     def update_balance_and_peak(self, new_bal: float) -> bool:
         self.account_balance = float(new_bal)
 
+        # تثبيت نقطة البداية على أول رصيد فعلي مؤكد يصل من السيرفر عند عدم وجود صفقات مفتوحة
+        if self.is_running and self.limits_enabled and self.limit_start_balance is None and not self.active_trades:
+            self.limit_start_balance = float(new_bal)
+
         if self.peak_balance is None:
             self.peak_balance = float(new_bal)
         elif float(new_bal) >= self.peak_balance:
@@ -684,10 +688,17 @@ class AboodControlBot:
                 ))
                 self.reset_boost_state(reset_peak=False)
 
-        return self.check_and_enforce_limits(float(new_bal), allow_loss_check=(len(self.active_trades) == 0))
+        # فحص حد الربح وحد الخسارة حصريًا على الرصيد الفعلي المؤكد عند عدم وجود صفقات مفتوحة
+        if len(self.active_trades) == 0:
+            return self.check_and_enforce_limits(float(new_bal), allow_loss_check=True)
+        return False
 
     def check_and_enforce_limits(self, current_bal: float, allow_loss_check: bool = True) -> bool:
         if not self.is_running or not self.limits_enabled:
+            return False
+
+        # عدم الفحص أثناء وجود صفقات نشطة مفتوحة لأن مبالغها مخصومة مؤقتًا من الرصيد
+        if self.active_trades:
             return False
 
         if self.limit_start_balance is None:
@@ -1619,7 +1630,7 @@ class AboodControlBot:
                         elif data == "cmd_start":
                             self.is_running = True
                             self.awaiting_input = None
-                            if self.limits_enabled:
+                            if self.limits_enabled and not self.active_trades:
                                 self.capture_start_balance_on_run()
                             if self.strategy_mode in ("AI", "INDICATORS"):
                                 asyncio.create_task(self.subscribe_all_eligible_pairs())
@@ -2234,10 +2245,7 @@ class AboodControlBot:
                             self.global_step_index = 0
                         self.current_cycle_spent = 0.0
 
-                        if self.limits_enabled and self.limit_start_balance is not None and self.account_balance is not None and self.profit_limit > 0:
-                            est_bal = float(self.account_balance) + won_amount + (won_amount * (self.payouts.get(asset, self.min_payout) / 100.0))
-                            if self.check_and_enforce_limits(est_bal):
-                                break
+
 
                         if self.boost_enabled and self.in_boost_recovery and self.boost_mode == "TRADES":
                             self.boost_wins_done += 1
