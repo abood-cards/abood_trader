@@ -3205,20 +3205,28 @@ class AboodControlBot:
 
         self.trade_seq += 1
         entry_price = self.latest_prices.get(asset)
-        exact_next_boundary = float(trade_minute + 60) + SERVER_CLOCK_OFFSET
-        close_ts = exact_next_boundary if trade_minute > 0 else (self.get_server_now() + TRADE_DURATION + MARTINGALE_OFFSET)
+        now_srv = self.get_server_now()
+        if trade_minute > 0:
+            close_ts = float(trade_minute + 60) + SERVER_CLOCK_OFFSET
+        else:
+            close_ts = now_srv + TRADE_DURATION + MARTINGALE_OFFSET
 
         sig_sym = self.format_signal_symbol(asset)
         dir_text = "🟢 CALL UP 📈" if direction == "call" else "🔴 PUT DOWN 📉"
 
         if trade_source == "SIGNALS":
-            if g_idx == 0 and not is_draw_retry:
-                now_str = datetime.now(tz=TZ_UTC3).strftime("%H:%M:%S")
-                asyncio.create_task(self.send_admin(
-                    f"🚀 <b>تنفيذ إشارة القناة (دخول أساسي):</b>\n"
-                    f"🏛 <code>{sig_sym}</code> | {dir_text}\n"
-                    f"💵 <b>المبلغ:</b> <code>${amount}</code> | ⏰ <code>{now_str}</code>"
-                ))
+            if g_idx == 0 and not is_draw_retry and signal_uid is None:
+                entry_dt_str = datetime.fromtimestamp(trade_minute - self.server_hour_shift, tz=TZ_UTC3).strftime("%H:%M:%S") if trade_minute > 0 else datetime.now(tz=TZ_UTC3).strftime("%H:%M:%S")
+                sig_card = (
+                    f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
+                    f"┃ 📡 <b>إشارة قناة خارجية</b>\n"
+                    f"┃ 🏛 <code>{sig_sym}</code>\n"
+                    f"┃ ⏰ Entry  <code>{entry_dt_str}</code> [UTC+3]\n"
+                    f"┃ ⏱ Expiry  M1\n"
+                    f"┃ {dir_text}\n"
+                    f"╰━━━━━━━━━━━━━━━╯"
+                )
+                signal_uid = self.enqueue_new_signal(sig_card)
         elif is_cont_entry:
             cont_msg = (
                 f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
@@ -3323,10 +3331,10 @@ class AboodControlBot:
 
             deadlines = []
             if self.active_trades:
-                deadlines.append(min(t["close_ts"] - server_now for t in self.active_trades))
+                deadlines.append(min((t["close_ts"] - self.entry_lead_seconds) - server_now for t in self.active_trades))
             if self.locked_candidates:
                 earliest_minute = min(c["target_minute"] for c in self.locked_candidates)
-                deadlines.append((earliest_minute + 60.0 + SERVER_CLOCK_OFFSET) - server_now)
+                deadlines.append((earliest_minute + 60.0 + SERVER_CLOCK_OFFSET - self.entry_lead_seconds) - server_now)
             if self.sig_pending_queue:
                 earliest_sig = min(s["entry_epoch_utc"] for s in self.sig_pending_queue)
                 deadlines.append(earliest_sig - now_utc)
@@ -3379,18 +3387,13 @@ class AboodControlBot:
                     # أ) حالة الربح (WIN)
                     if result == "WIN":
                         self.record_trade_outcome(sig_sym, is_win=True, attempt_num=attempt_num, trade_source=t_source)
-                        if t_source == "SIGNALS":
-                            asyncio.create_task(self.send_admin(
-                                f"🏆 <b>ربح إشارة القناة WIN{sup_num} ✅</b> | <code>{sig_sym}</code>"
-                            ))
-                        else:
-                            win_msg = (
-                                f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
-                                f"┃ 🏛 <code>{sig_sym}</code>\n"
-                                f"┃ 🏆 <b>WIN{sup_num} ✅</b>\n"
-                                f"╰━━━━━━━━━━━━━━━╯"
-                            )
-                            self.enqueue_signal_reply(sig_uid, win_msg)
+                        win_msg = (
+                            f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
+                            f"┃ 🏛 <code>{sig_sym}</code>\n"
+                            f"┃ 🏆 <b>WIN{sup_num} ✅</b>\n"
+                            f"╰━━━━━━━━━━━━━━━╯"
+                        )
+                        self.enqueue_signal_reply(sig_uid, win_msg)
 
                         if not any(t["g_idx"] > 0 for t in self.active_trades):
                             self.global_step_index = 0
@@ -3453,26 +3456,25 @@ class AboodControlBot:
                     if t_source == "SIGNALS":
                         next_g_idx = g_idx + 1
                         if next_g_idx < len(ladder) and self.is_running:
-                            next_amt = ladder[next_g_idx]
-                            asyncio.create_task(self.send_admin(
-                                f"🔁 <b>تدبيل إشارة القناة ({next_g_idx}/{self.sig_mtg_steps}):</b>\n"
-                                f"🏛 <code>{sig_sym}</code> | المبلغ القادم: <b>${next_amt}</b>"
-                            ))
                             await self.open_trade(
                                 asset,
                                 direction,
                                 g_idx=next_g_idx,
                                 p_idx=next_g_idx,
                                 trade_minute=next_minute,
-                                signal_uid=None,
+                                signal_uid=sig_uid,
                                 cycle_base=trade_cycle_base,
                                 trade_source="SIGNALS"
                             )
                         else:
                             self.record_trade_outcome(sig_sym, is_win=False, attempt_num=attempt_num, trade_source="SIGNALS")
-                            asyncio.create_task(self.send_admin(
-                                f"❌ <b>خسارة إشارة القناة (LOSS)</b> | <code>{sig_sym}</code>"
-                            ))
+                            loss_msg = (
+                                f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
+                                f"┃ 🏛 <code>{sig_sym}</code>\n"
+                                f"┃ ❌ <b>LOSS</b>\n"
+                                f"╰━━━━━━━━━━━━━━━╯"
+                            )
+                            self.enqueue_signal_reply(sig_uid, loss_msg)
                             if self.boost_enabled and not self.in_boost_recovery:
                                 self.in_boost_recovery = True
                                 self.boost_wins_done = 0
@@ -3558,28 +3560,27 @@ class AboodControlBot:
                             )
 
             # ========================================================
-            # 2) فحص ودخول إشارات القناة الخارجية عند حلول وقتها بالملي ثانية
+            # 2) فحص ودخول إشارات القناة الخارجية في بداية الشمعة المحددة بالملي ثانية
             # ========================================================
             if self.sig_pending_queue and self.is_running and self.bot_engine_mode == "SIGNALS":
-                due_sigs = [s for s in self.sig_pending_queue if (s["entry_epoch_utc"] - now_utc) <= self.entry_lead_seconds]
+                due_sigs = [s for s in self.sig_pending_queue if now_utc >= s["entry_epoch_utc"]]
                 for sig_item in due_sigs:
                     if sig_item in self.sig_pending_queue:
                         self.sig_pending_queue.remove(sig_item)
                     if not self.is_running or self.check_and_enforce_limits():
                         break
-                    # تجاهل الإشارة إذا تأخرت أكثر من 4 ثوانٍ عن موعدها المحدد
-                    if (now_utc - sig_item["entry_epoch_utc"]) > 4.0:
-                        log("SIG_LATE", f"تجاهل إشارة متأخرة: {sig_item['asset']}")
+                    if (now_utc - sig_item["entry_epoch_utc"]) > 3.0:
+                        log("SIG_LATE", f"تجاهل إشارة متأخرة: {sig_item['asset']} (تأخر {now_utc - sig_item['entry_epoch_utc']:.2f}ث)")
                         continue
 
                     asset = self.resolve_signal_asset(sig_item["base_code"], sig_item["asset"].endswith("_otc"))
-                    sig_trade_minute = (int(self.get_server_now()) // 60) * 60
+                    exact_candle_start = (int(sig_item["entry_epoch_utc"] // 60) * 60) + int(round(self.server_hour_shift))
                     await self.open_trade(
                         asset,
                         sig_item["direction"],
                         g_idx=0,
                         p_idx=0,
-                        trade_minute=sig_trade_minute,
+                        trade_minute=exact_candle_start,
                         signal_uid=None,
                         cycle_base=self.get_current_entry_base(source="SIGNALS"),
                         trade_source="SIGNALS"
