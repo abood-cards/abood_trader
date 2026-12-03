@@ -342,6 +342,7 @@ class AboodControlBot:
         self.pulse_daily_records = []
         self.pulse_total_turnover = 0.0
         self.pulse_last_scan_ts = 0.0
+        self.pulse_pending_signal = None  # الصفقة المجهزة للدخول عند بداية الشمعة القادمة تماماً
 
         # الإعدادات الأساسية المشتركة (الحسابات + الحدود الدقيقة + التعزيز الذكي)
         self.is_running = False
@@ -1252,7 +1253,7 @@ class AboodControlBot:
     def refresh_mode_state(self):
         if self.active_trades:
             self.mode = "IN_TRADE"
-        elif self.locked_candidates or self.sig_pending_queue:
+        elif self.locked_candidates or self.sig_pending_queue or self.pulse_pending_signal:
             self.mode = "LOCKED"
         else:
             self.mode = "SCANNING"
@@ -1285,6 +1286,7 @@ class AboodControlBot:
         self.mode = "SCANNING"
         self.locked_candidates.clear()
         self.sig_pending_queue.clear()
+        self.pulse_pending_signal = None
         self.active_trades.clear()
         self.global_step_index = 0
         self.pending_martingale_steps.clear()
@@ -1789,7 +1791,10 @@ class AboodControlBot:
                 t_names = " | ".join(
                     f"{self.format_signal_symbol(t['asset'])} (${t['amount']})" for t in self.active_trades
                 )
-                p_act = f"⚡ صفقة نشطة (بانتظار الإغلاق/التدبيل والنتيجة): {t_names}"
+                p_act = f"⚡ صفقة نشطة (بانتظار نهاية الدقيقة/التدبيل): {t_names}"
+            elif self.pulse_pending_signal:
+                ps = self.pulse_pending_signal
+                p_act = f"🎯 مجهّز للدخول عند بداية الدقيقة ({ps['entry_time_utc3_str']}): {self.format_signal_symbol(ps['asset'])}"
             else:
                 p_act = "🔍 يمسح ويحلل جميع الأزواج والعملات لاقتناص فرصة سريعة"
 
@@ -3539,6 +3544,8 @@ class AboodControlBot:
             if self.sig_pending_queue:
                 earliest_sig = min(s["entry_epoch_utc"] + SIGNAL_ENTRY_OFFSET for s in self.sig_pending_queue)
                 deadlines.append(earliest_sig - now_utc)
+            if self.pulse_pending_signal:
+                deadlines.append((self.pulse_pending_signal["target_entry_srv"] + SIGNAL_ENTRY_OFFSET) - server_now)
 
             min_remaining = min(deadlines)
             if min_remaining > 1.5:
@@ -3787,6 +3794,26 @@ class AboodControlBot:
                         cycle_base=self.get_current_entry_base(source="SIGNALS"),
                         trade_source="SIGNALS"
                     )
+
+            # ========================================================
+            # 2.5) تنفيذ صفقة القنص السريع (PULSE) في بداية الشمعة الجديدة بالملي ثانية
+            # ========================================================
+            if self.pulse_pending_signal and self.is_running and self.bot_engine_mode == "PULSE":
+                ps = self.pulse_pending_signal
+                if server_now >= (ps["target_entry_srv"] + SIGNAL_ENTRY_OFFSET):
+                    self.pulse_pending_signal = None
+                    if not self.check_and_enforce_limits() and not self.active_trades:
+                        exact_min = int(ps["target_entry_srv"])
+                        await self.open_trade(
+                            ps["asset"],
+                            ps["direction"],
+                            g_idx=0,
+                            p_idx=0,
+                            trade_minute=exact_min,
+                            signal_uid=ps["signal_uid"],
+                            cycle_base=self.get_current_entry_base(source="PULSE"),
+                            trade_source="PULSE"
+                        )
 
             # ========================================================
             # 3) فحص الأزواج المجهّزة في قائمة الانتظار (وضع الشطرنج)
@@ -4463,13 +4490,14 @@ class AboodControlBot:
 
     async def pulse_auto_hunter_loop(self):
         """
-        حلقة القنص السريع:
-        - لا تفتح صفقة جديدة طالما هناك صفقة نشطة أو تدبيل جارٍ (تنتظر اكتمالها ونشر النتيجة في القناة).
-        - فور انتهاء الصفقة وتدبيلاتها وإرسال النتيجة، تبدأ مباشرةً بالبحث السريع عبر جميع الأزواج والعملات.
+        حلقة القنص السريع المضبوطة على بداية الشمعة ونهايتها (دقيقة كاملة M1):
+        - لا تفتح ولا تجهز صفقة جديدة طالما هناك صفقة نشطة أو تدبيل جارٍ أو صفقة مجهزة بانتظار بداية الدقيقة.
+        - عند رصد فرصة قوية، تحدد موعد الدخول عند بداية الشمعة القادمة تماماً (xx:xx:00) وتنشرها في القناة فوراً،
+          ليقوم مراقب الدقة (0.5ms) بتنفيذها في بداية الشمعة الجديدة وإغلاقها/تدبيلها عند نهاية الدقيقة تماماً.
         """
         hunt_idx = 0
         while True:
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(0.25)
             if not self.is_running or self.bot_engine_mode != "PULSE":
                 continue
             if not self.ws or not self.authenticated:
@@ -4477,7 +4505,14 @@ class AboodControlBot:
             if self.check_and_enforce_limits():
                 continue
 
-            if self.active_trades:
+            if self.active_trades or self.pulse_pending_signal is not None:
+                continue
+
+            server_now = self.get_server_now()
+            sec_in_minute = server_now % 60.0
+
+            # البحث في النصف الثاني من الدقيقة (من الثانية 25 إلى 58.5) لضمان قراءة ناضجة للشمعة والدخول مع بداية الدقيقة القادمة
+            if sec_in_minute < 25.0 or sec_in_minute > 58.5:
                 continue
 
             all_pairs = list(dict.fromkeys(
@@ -4495,15 +4530,23 @@ class AboodControlBot:
                 self.req_index += 1
                 try:
                     await self.ws.send(f'42["changeSymbol",{{"asset":"{pair}","period":60}}]')
-                    await self.ws.send(f'42["loadHistoryPeriod",{json.dumps({"asset": pair, "index": self.req_index, "time": int(self.get_server_now()), "offset": 3600, "period": 60})}]')
+                    await self.ws.send(f'42["loadHistoryPeriod",{json.dumps({"asset": pair, "index": self.req_index, "time": int(server_now), "offset": 3600, "period": 60})}]')
                 except Exception:
                     continue
-                await asyncio.sleep(0.45)
+                await asyncio.sleep(0.35)
 
             setup_dir, setup_info = self.evaluate_pulse_setup(pair)
-            if setup_dir is not None and not self.active_trades and self.is_running:
+            if setup_dir is not None and not self.active_trades and self.pulse_pending_signal is None and self.is_running:
+                server_now = self.get_server_now()
+                # بداية الشمعة القادمة (بداية الدقيقة الجديدة تماماً)
+                next_candle_start_srv = float(((int(server_now) // 60) + 1) * 60)
+                if (next_candle_start_srv - server_now) < 0.8:
+                    continue
+
+                real_entry_ts = next_candle_start_srv - self.server_hour_shift
+                entry_time_str = datetime.fromtimestamp(real_entry_ts, tz=TZ_UTC3).strftime("%H:%M:%S")
                 sig_sym = self.format_signal_symbol(pair)
-                now_str = datetime.now(tz=TZ_UTC3).strftime("%H:%M:%S")
+
                 dir_block = (
                     "┃ 🔴 <b>PUT DOWN 📉</b>\n┃ 📌 إذا أغلقت خضراء 🟢 ⬅️ بيع"
                     if setup_dir == "put"
@@ -4513,24 +4556,22 @@ class AboodControlBot:
                     f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
                     f"┃ ⚡ <b>قنص سريع (Pulse • {setup_info})</b>\n"
                     f"┃ 🏛 <code>{sig_sym}</code>\n"
-                    f"┃ ⏰ Entry  <code>{now_str}</code> [UTC+3]\n"
+                    f"┃ ⏰ Entry  <code>{entry_time_str}</code> [UTC+3]\n"
                     f"┃ ⏱ Expiry  M1\n"
                     f"{dir_block}\n"
                     f"╰━━━━━━━━━━━━━━━╯"
                 )
                 posted_uid = self.enqueue_new_signal(pulse_card)
-                cur_minute_bucket = (int(self.get_server_now()) // 60) * 60
-                log("PULSE_HUNT", f"⚡ اقتناص سريع على {sig_sym} ({setup_dir.upper()} | {setup_info}) — دخول فوري")
-                await self.open_trade(
-                    pair,
-                    setup_dir,
-                    g_idx=0,
-                    p_idx=0,
-                    trade_minute=cur_minute_bucket,
-                    signal_uid=posted_uid,
-                    cycle_base=self.get_current_entry_base(source="PULSE"),
-                    trade_source="PULSE"
-                )
+                self.pulse_pending_signal = {
+                    "asset": pair,
+                    "direction": setup_dir,
+                    "setup_info": setup_info,
+                    "target_entry_srv": next_candle_start_srv,
+                    "entry_time_utc3_str": entry_time_str,
+                    "signal_uid": posted_uid
+                }
+                self.refresh_mode_state()
+                log("PULSE_LOCK", f"🎯 تجهيز قنص سريع على {sig_sym} ({setup_dir.upper()} | {setup_info}) — الدخول عند بداية الشمعة: {entry_time_str} [UTC+3]")
 
     async def run(self):
         headers = {
