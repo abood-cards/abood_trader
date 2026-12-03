@@ -330,8 +330,18 @@ def calc_atr(candles_list: list[dict], period: int = 14) -> float | None:
 
 class AboodControlBot:
     def __init__(self):
-        # وضع التشغيل الرئيسي: "CHESS" (استراتيجية الشطرنج) أو "SIGNALS" (متابعة قناة الإشارات)
+        # وضع التشغيل الرئيسي:
+        # "CHESS"   -> استراتيجية الشطرنج
+        # "SIGNALS" -> متابعة قناة الإشارات الخارجية
+        # "PULSE"   -> محرك القنص السريع المدمج (صفقة تلو الأخرى بعد إتمام التدبيلات ونشر النتيجة)
         self.bot_engine_mode = "CHESS"
+        self.pulse_base_amount = 10.0
+        self.pulse_mtg_steps = 1  # تدبيلة واحدة افتراضيًا لسرعة الحسم وحماية الحساب
+        self.pulse_mtg_multiplier = 2.0
+        self.pulse_stats_date = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
+        self.pulse_daily_records = []
+        self.pulse_total_turnover = 0.0
+        self.pulse_last_scan_ts = 0.0
 
         # الإعدادات الأساسية المشتركة (الحسابات + الحدود الدقيقة + التعزيز الذكي)
         self.is_running = False
@@ -485,9 +495,17 @@ class AboodControlBot:
                     self.sig_stats_date = today_str
                     self.sig_daily_records = list(st.get("sig_daily_records", []))
                     self.sig_total_turnover = float(st.get("sig_total_turnover", 0.0))
+                if st.get("pulse_stats_date") == today_str:
+                    self.pulse_stats_date = today_str
+                    self.pulse_daily_records = list(st.get("pulse_daily_records", []))
+                    self.pulse_total_turnover = float(st.get("pulse_total_turnover", 0.0))
+
+                self.pulse_base_amount = float(st.get("pulse_base_amount", 10.0))
+                self.pulse_mtg_steps = int(st.get("pulse_mtg_steps", 1))
+                self.pulse_mtg_multiplier = float(st.get("pulse_mtg_multiplier", 2.0))
 
                 saved_engine = str(st.get("bot_engine_mode", "CHESS")).upper()
-                self.bot_engine_mode = saved_engine if saved_engine in ("CHESS", "SIGNALS") else "CHESS"
+                self.bot_engine_mode = saved_engine if saved_engine in ("CHESS", "SIGNALS", "PULSE") else "CHESS"
                 self.sig_base_amount = float(st.get("sig_base_amount", 10.0))
                 self.sig_mtg_steps = int(st.get("sig_mtg_steps", 2))
                 self.sig_mtg_multiplier = float(st.get("sig_mtg_multiplier", 2.0))
@@ -514,9 +532,15 @@ class AboodControlBot:
                     "stats_date": self.stats_date,
                     "daily_records": self.daily_records,
                     "total_turnover": self.total_turnover,
+                    "pulse_base_amount": self.pulse_base_amount,
+                    "pulse_mtg_steps": self.pulse_mtg_steps,
+                    "pulse_mtg_multiplier": self.pulse_mtg_multiplier,
                     "sig_stats_date": self.sig_stats_date,
                     "sig_daily_records": self.sig_daily_records,
                     "sig_total_turnover": self.sig_total_turnover,
+                    "pulse_stats_date": self.pulse_stats_date,
+                    "pulse_daily_records": self.pulse_daily_records,
+                    "pulse_total_turnover": self.pulse_total_turnover,
                     "limits_enabled": self.limits_enabled,
                     "profit_limit": self.profit_limit,
                     "loss_limit": self.loss_limit,
@@ -970,6 +994,12 @@ class AboodControlBot:
             self.sig_total_turnover = 0.0
             self._save_bot_state()
             log("SIG_STATS", "تم تصفير إحصائيات قناة الإشارات بالكامل 🗑️")
+        elif self.bot_engine_mode == "PULSE":
+            self.pulse_stats_date = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
+            self.pulse_daily_records.clear()
+            self.pulse_total_turnover = 0.0
+            self._save_bot_state()
+            log("PULSE_STATS", "تم تصفير إحصائيات القنص السريع بالكامل 🗑️")
         else:
             self.stats_date = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
             self.daily_records.clear()
@@ -989,6 +1019,16 @@ class AboodControlBot:
                 "result": "WIN" if is_win else "LOSS",
                 "step": attempt_num
             })
+        elif trade_source == "PULSE":
+            if today_str != self.pulse_stats_date:
+                self.pulse_stats_date = today_str
+                self.pulse_daily_records.clear()
+                self.pulse_total_turnover = 0.0
+            self.pulse_daily_records.append({
+                "pair": pair_name,
+                "result": "WIN" if is_win else "LOSS",
+                "step": attempt_num
+            })
         else:
             if today_str != self.stats_date:
                 self.stats_date = today_str
@@ -1003,10 +1043,18 @@ class AboodControlBot:
 
     def format_daily_stats_report(self, force_source: str | None = None) -> str:
         src = force_source or self.bot_engine_mode
-        is_sig = (src == "SIGNALS")
-        records = self.sig_daily_records if is_sig else self.daily_records
-        turnover_val = self.sig_total_turnover if is_sig else self.total_turnover
-        title_badge = "📡 إحصائيات قناة الإشارات (Signals)" if is_sig else "♟ إحصائيات الشطرنج (Chess)"
+        if src == "SIGNALS":
+            records = self.sig_daily_records
+            turnover_val = self.sig_total_turnover
+            title_badge = "📡 إحصائيات قناة الإشارات (Signals)"
+        elif src == "PULSE":
+            records = self.pulse_daily_records
+            turnover_val = self.pulse_total_turnover
+            title_badge = "⚡ إحصائيات القنص السريع (Pulse Sniper)"
+        else:
+            records = self.daily_records
+            turnover_val = self.total_turnover
+            title_badge = "♟ إحصائيات الشطرنج (Chess)"
 
         now_dt = datetime.now(tz=TZ_UTC3)
         days_ar = {
@@ -1147,7 +1195,12 @@ class AboodControlBot:
 
     def get_current_entry_base(self, source: str | None = None) -> float:
         src = source or self.bot_engine_mode
-        orig = self.sig_base_amount if src == "SIGNALS" else self.base_amount
+        if src == "SIGNALS":
+            orig = self.sig_base_amount
+        elif src == "PULSE":
+            orig = self.pulse_base_amount
+        else:
+            orig = self.base_amount
         if self.boost_enabled and self.in_boost_recovery:
             return orig + self.boost_increment
         return orig
@@ -1155,9 +1208,11 @@ class AboodControlBot:
     def get_trade_ladder(self, custom_base: float | None = None, source: str | None = None) -> list[float]:
         src = source or self.bot_engine_mode
         active_base = custom_base if custom_base is not None else self.get_current_entry_base(source=src)
-        if src == "SIGNALS":
-            total_attempts = 1 + max(0, self.sig_mtg_steps)
-            mult = max(0.1, self.sig_mtg_multiplier)
+        if src in ("SIGNALS", "PULSE"):
+            steps_cfg = self.sig_mtg_steps if src == "SIGNALS" else self.pulse_mtg_steps
+            mult_cfg = self.sig_mtg_multiplier if src == "SIGNALS" else self.pulse_mtg_multiplier
+            total_attempts = 1 + max(0, steps_cfg)
+            mult = max(0.1, mult_cfg)
             ladder = []
             for i in range(total_attempts):
                 val = active_base * (mult ** i)
@@ -1245,14 +1300,18 @@ class AboodControlBot:
             else {"text": "▶️ بدء التداول", "callback_data": "cmd_start"}
         )
 
-        # الزر الجانبي للتبديل بين الوضعين (الشطرنج <-> قناة الإشارات)
+        # أزرار التبديل الجانبية بين الأوضاع الثلاثة (الشطرنج / قناة الإشارات / القنص السريع)
         chess_tab_btn = {
-            "text": "✅ ♟ استراتيجية الشطرنج" if self.bot_engine_mode == "CHESS" else "♟ استراتيجية الشطرنج",
+            "text": "✅ ♟ الشطرنج" if self.bot_engine_mode == "CHESS" else "♟ الشطرنج",
             "callback_data": "switch_engine_CHESS"
         }
         signals_tab_btn = {
-            "text": "✅ 📡 قناة الإشارات (Signals)" if self.bot_engine_mode == "SIGNALS" else "📡 قناة الإشارات (Signals)",
+            "text": "✅ 📡 الإشارات" if self.bot_engine_mode == "SIGNALS" else "📡 الإشارات",
             "callback_data": "switch_engine_SIGNALS"
+        }
+        pulse_tab_btn = {
+            "text": "✅ ⚡ القنص السريع" if self.bot_engine_mode == "PULSE" else "⚡ القنص السريع",
+            "callback_data": "switch_engine_PULSE"
         }
 
         mode_btn = (
@@ -1277,7 +1336,7 @@ class AboodControlBot:
             return {
                 "inline_keyboard": [
                     [toggle_btn, {"text": "📡 تحديث الحالة", "callback_data": "cmd_status"}],
-                    [chess_tab_btn, signals_tab_btn],
+                    [chess_tab_btn, signals_tab_btn, pulse_tab_btn],
                     [mode_btn, {"text": "👤 إدارة الحسابات", "callback_data": "menu_accounts"}],
                     [limits_btn, {"text": "⚙️ ضبط الحدود", "callback_data": "menu_limits"}],
                     [
@@ -1295,6 +1354,34 @@ class AboodControlBot:
                     ],
                     [
                         {"text": "🗑️ تصفير إحصائيات الإشارات", "callback_data": "stats_reset"}
+                    ]
+                ]
+            }
+
+        # لوحة إعدادات وضع القنص السريع المدمج (PULSE)
+        if self.bot_engine_mode == "PULSE":
+            pmult_lbl = f"×{self.pulse_mtg_multiplier:g}" + (" (ثابت)" if self.pulse_mtg_multiplier == 1 else "")
+            return {
+                "inline_keyboard": [
+                    [toggle_btn, {"text": "📡 تحديث الحالة", "callback_data": "cmd_status"}],
+                    [chess_tab_btn, signals_tab_btn, pulse_tab_btn],
+                    [mode_btn, {"text": "👤 إدارة الحسابات", "callback_data": "menu_accounts"}],
+                    [limits_btn, {"text": "⚙️ ضبط الحدود", "callback_data": "menu_limits"}],
+                    [
+                        {"text": f"💵 الأساسي (${self.pulse_base_amount:g})", "callback_data": "set_pulse_amount"},
+                        {"text": f"🔁 عدد التدبيلات ({self.pulse_mtg_steps})", "callback_data": "set_pulse_steps"}
+                    ],
+                    [
+                        {"text": f"✖️ حجم التدبيل ({pmult_lbl})", "callback_data": "set_pulse_mult"},
+                        boost_btn
+                    ],
+                    [{"text": "⚙️ ضبط التعزيز", "callback_data": "menu_boost"}],
+                    [
+                        {"text": "📊 إحصائيات القنص", "callback_data": "stats_preview"},
+                        {"text": "📢 نشر بالقناة", "callback_data": "stats_publish"}
+                    ],
+                    [
+                        {"text": "🗑️ تصفير الإحصائيات", "callback_data": "stats_reset"}
                     ]
                 ]
             }
@@ -1685,6 +1772,46 @@ class AboodControlBot:
                 f"🛡️ <b>وضع التعزيز:</b> {boost_status}"
             )
 
+        # لوحة وضع القنص السريع المدمج (PULSE)
+        if self.bot_engine_mode == "PULSE":
+            p_ladder = self.get_trade_ladder(source="PULSE")
+            p_ladder_str = " ⬅️ ".join(f"${x}" for x in p_ladder)
+            p_total = len(self.pulse_daily_records)
+            p_wins = sum(1 for r in self.pulse_daily_records if r["result"] == "WIN")
+            p_rate = (p_wins / p_total * 100.0) if p_total > 0 else 0.0
+            p_turn = format_money(self.pulse_total_turnover)
+            pmult_desc = (
+                f"<code>×{self.pulse_mtg_multiplier:g}</code> (مبلغ ثابت)"
+                if self.pulse_mtg_multiplier == 1
+                else f"<code>×{self.pulse_mtg_multiplier:g}</code> (<code>{p_ladder_str}</code>)"
+            )
+            if self.active_trades:
+                t_names = " | ".join(
+                    f"{self.format_signal_symbol(t['asset'])} (${t['amount']})" for t in self.active_trades
+                )
+                p_act = f"⚡ صفقة نشطة (بانتظار الإغلاق/التدبيل والنتيجة): {t_names}"
+            else:
+                p_act = "🔍 يمسح ويحلل جميع الأزواج والعملات لاقتناص فرصة سريعة"
+
+            return (
+                f"⚡ <b>لوحة إدارة عبود تريدينج — وضع القنص السريع (Pulse)</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"⚙️ <b>الحالة:</b> {status_icon}\n"
+                f"👤 <b>الحساب النشط:</b> <b>{safe_acc_name}</b> (<code>{acc['uid']}</code>)\n"
+                f"🎛 <b>نوع الحساب:</b> {acc_mode_str}\n"
+                f"💰 <b>{bal_label}:</b> <code>{bal_str}</code>\n"
+                f"🌐 <b>السيرفر:</b> {conn_icon}\n"
+                f"📍 <b>النشاط:</b> {p_act}\n"
+                f"📊 <b>إحصائيات القنص اليوم:</b> <code>{p_wins}/{p_total}</code> ({p_rate:.1f}%)\n"
+                f"💵 <b>عائد تداول القنص:</b> <code>${p_turn}</code>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"💵 <b>المبلغ الأساسي:</b> <code>${self.pulse_base_amount:g}</code>\n"
+                f"🔁 <b>عدد التدبيلات:</b> <code>{self.pulse_mtg_steps}</code> (إجمالي {1 + self.pulse_mtg_steps} محاولات)\n"
+                f"✖️ <b>حجم التدبيل:</b> {pmult_desc}\n"
+                f"🎯 <b>الحدود (ربح/خسارة):</b> {limits_status}\n"
+                f"🛡️ <b>وضع التعزيز:</b> {boost_status}"
+            )
+
         # لوحة وضع استراتيجية الشطرنج (CHESS)
         ladder = self.get_trade_ladder(source="CHESS")
         ladder_str = " ⬅️ ".join(f"${x}" for x in ladder)
@@ -2003,7 +2130,7 @@ class AboodControlBot:
                         # التبديل الجانبي بين استراتيجية الشطرنج وقناة الإشارات
                         if data.startswith("switch_engine_"):
                             target_engine = data.replace("switch_engine_", "")
-                            if target_engine in ("CHESS", "SIGNALS") and target_engine != self.bot_engine_mode:
+                            if target_engine in ("CHESS", "SIGNALS", "PULSE") and target_engine != self.bot_engine_mode:
                                 self.bot_engine_mode = target_engine
                                 self.awaiting_input = None
                                 self.full_reset_to_scanning(f"التبديل إلى {target_engine}")
@@ -2041,6 +2168,18 @@ class AboodControlBot:
                             )
                             continue
 
+                        elif data == "set_pulse_amount":
+                            self.awaiting_input = "PULSE_BASE_AMOUNT"
+                            await self.send_admin("💵 أرسل الآن <b>المبلغ الأساسي لوضع القنص السريع</b> (مثال: <code>10</code>):")
+                            continue
+                        elif data == "set_pulse_steps":
+                            self.awaiting_input = "PULSE_MTG_STEPS"
+                            await self.send_admin("🔁 أرسل الآن <b>عدد التدبيلات</b> في وضع القنص السريع (مثال: <code>1</code> لتدبيلة واحدة أو <code>0</code> لبدون تدبيل):")
+                            continue
+                        elif data == "set_pulse_mult":
+                            self.awaiting_input = "PULSE_MTG_MULT"
+                            await self.send_admin("✖️ أرسل الآن <b>حجم (مضاعف) التدبيل</b> في وضع القنص السريع (مثال: <code>1</code> أو <code>2</code> أو <code>3</code>):")
+                            continue
                         elif data == "cmd_start":
                             self.is_running = True
                             self.awaiting_input = None
@@ -2571,6 +2710,61 @@ class AboodControlBot:
                             continue
 
                         # معالجة مدخلات إعدادات قناة الإشارات
+                        if self.awaiting_input == "PULSE_BASE_AMOUNT":
+                            try:
+                                val = float(text.replace("$", ""))
+                                if val >= 1:
+                                    self.pulse_base_amount = val
+                                    if self.bot_engine_mode == "PULSE":
+                                        self.effective_base_amount = (val + self.boost_increment) if self.in_boost_recovery else val
+                                    self._save_bot_state()
+                                    self.awaiting_input = None
+                                    p_lad = " ⬅️ ".join(f"${x}" for x in self.get_trade_ladder(source="PULSE"))
+                                    await self.send_admin(
+                                        f"✅ تم ضبط <b>المبلغ الأساسي للقنص السريع</b> إلى <b>${val:g}</b>.\n"
+                                        f"🔁 سلم التدبيل: <code>{p_lad}</code>",
+                                        self.build_main_keyboard()
+                                    )
+                            except ValueError:
+                                await self.send_admin("⚠️ أرسل رقمًا صحيحًا (مثال: <code>10</code>):")
+
+                        elif self.awaiting_input == "PULSE_MTG_STEPS":
+                            try:
+                                st = int(text)
+                                if 0 <= st <= 10:
+                                    self.pulse_mtg_steps = st
+                                    self._save_bot_state()
+                                    self.awaiting_input = None
+                                    p_lad = " ⬅️ ".join(f"${x}" for x in self.get_trade_ladder(source="PULSE"))
+                                    await self.send_admin(
+                                        f"✅ تم ضبط <b>عدد التدبيلات للقنص السريع</b> إلى <b>{st}</b>.\n"
+                                        f"🔁 السلم: <code>{p_lad}</code>",
+                                        self.build_main_keyboard()
+                                    )
+                                else:
+                                    await self.send_admin("⚠️ أدخل رقمًا بين 0 و 10:")
+                            except ValueError:
+                                await self.send_admin("⚠️ أرسل رقمًا صحيحًا (مثال: <code>1</code>):")
+
+                        elif self.awaiting_input == "PULSE_MTG_MULT":
+                            try:
+                                clean_m = text.lower().replace("×", "").replace("x", "").strip()
+                                mult_val = float(clean_m)
+                                if 0.5 <= mult_val <= 10.0:
+                                    self.pulse_mtg_multiplier = mult_val
+                                    self._save_bot_state()
+                                    self.awaiting_input = None
+                                    p_lad = " ⬅️ ".join(f"${x}" for x in self.get_trade_ladder(source="PULSE"))
+                                    await self.send_admin(
+                                        f"✅ تم ضبط <b>حجم التدبيل للقنص السريع</b> إلى <b>×{mult_val:g}</b>.\n"
+                                        f"🔁 السلم: <code>{p_lad}</code>",
+                                        self.build_main_keyboard()
+                                    )
+                                else:
+                                    await self.send_admin("⚠️ أدخل معاملًا بين 0.5 و 10:")
+                            except ValueError:
+                                await self.send_admin("⚠️ أرسل رقمًا صحيحًا (مثال: <code>1</code> أو <code>2</code>):")
+
                         if self.awaiting_input == "SIG_BASE_AMOUNT":
                             try:
                                 val = float(text.replace("$", ""))
@@ -3270,6 +3464,8 @@ class AboodControlBot:
 
         if trade_source == "SIGNALS":
             self.sig_total_turnover += amount
+        elif trade_source == "PULSE":
+            self.pulse_total_turnover += amount
         else:
             self.total_turnover += amount
         self.current_cycle_spent += amount
@@ -3457,8 +3653,8 @@ class AboodControlBot:
                     if self.check_and_enforce_limits():
                         break
 
-                    # معالجة خسارة وتدبيل صفقات قناة الإشارات الخارجية (SIGNALS)
-                    if t_source == "SIGNALS":
+                    # معالجة خسارة وتدبيل صفقات قناة الإشارات الخارجية (SIGNALS) أو القنص السريع (PULSE)
+                    if t_source in ("SIGNALS", "PULSE"):
                         next_g_idx = g_idx + 1
                         if next_g_idx < len(ladder) and self.is_running:
                             await self.open_trade(
@@ -3469,10 +3665,10 @@ class AboodControlBot:
                                 trade_minute=next_minute,
                                 signal_uid=sig_uid,
                                 cycle_base=trade_cycle_base,
-                                trade_source="SIGNALS"
+                                trade_source=t_source
                             )
                         else:
-                            self.record_trade_outcome(sig_sym, is_win=False, attempt_num=attempt_num, trade_source="SIGNALS")
+                            self.record_trade_outcome(sig_sym, is_win=False, attempt_num=attempt_num, trade_source=t_source)
                             loss_msg = (
                                 f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
                                 f"┃ 🏛 <code>{sig_sym}</code>\n"
@@ -3485,7 +3681,8 @@ class AboodControlBot:
                                 self.boost_wins_done = 0
                                 if self.peak_balance is None and self.account_balance is not None:
                                     self.peak_balance = float(self.account_balance)
-                                self.effective_base_amount = self.sig_base_amount + self.boost_increment
+                                orig_b = self.pulse_base_amount if t_source == "PULSE" else self.sig_base_amount
+                                self.effective_base_amount = orig_b + self.boost_increment
                                 self._notify_boost_activated()
                             self.current_cycle_spent = 0.0
                         continue
@@ -4204,6 +4401,137 @@ class AboodControlBot:
                     except Exception:
                         pass
 
+    # ==========================================
+    # محرك القنص السريع المدمج (PULSE ENGINE — M1 Quick Sniper)
+    # ==========================================
+    def evaluate_pulse_setup(self, asset: str) -> tuple[str | None, str]:
+        """
+        يقيّم الزوج على فريم الدقيقة (M1) بنظام ارتداد التشبع والرفض السعري:
+        - يتطلب توفر شموع كافية وسيولة/عائد مقبول.
+        - يبحث عن شمعة سابقة قوية معاكسة للاتجاه (خضراء للبيع PUT أو حمراء للشراء CALL)
+          مع تأكيد تشبع RSI أو اقتراب من البولينجر باند وتجنب الشموع المسطحة/الضعيفة.
+        """
+        pair_candles = self.candles.get(asset, {})
+        sorted_mins = sorted(pair_candles.keys())
+        if len(sorted_mins) < 16:
+            return None, ""
+
+        ordered = [pair_candles[m] for m in sorted_mins[-30:]]
+        closes = [float(c["close"]) for c in ordered]
+        prev_c = ordered[-2]
+
+        prev_col = candle_color(float(prev_c["open"]), float(prev_c["close"]))
+        prev_body = abs(float(prev_c["close"]) - float(prev_c["open"]))
+        prev_high = float(prev_c.get("high", max(prev_c["open"], prev_c["close"])))
+        prev_low = float(prev_c.get("low", min(prev_c["open"], prev_c["close"])))
+        prev_range = max(prev_high - prev_low, prev_body)
+
+        if prev_body <= 0 or prev_range <= 0:
+            return None, ""
+        if (prev_body / prev_range) < 0.25:
+            return None, ""
+
+        rsi_val = calc_rsi(closes, period=14)
+        bb_val = calc_bollinger(closes, period=20, mult=2.0)
+        c_price = closes[-1]
+
+        if prev_col == "GREEN":
+            rsi_ok = (rsi_val is None) or (rsi_val >= 58.0)
+            bb_ok = True
+            if bb_val is not None:
+                lower, mid, upper = bb_val
+                half = upper - mid
+                if half > 0:
+                    bb_ok = ((c_price - mid) / half) >= 0.45
+            if rsi_ok and bb_ok:
+                tag = f"RSI:{rsi_val:.0f}" if rsi_val is not None else "BB"
+                return "put", tag
+
+        if prev_col == "RED":
+            rsi_ok = (rsi_val is None) or (rsi_val <= 42.0)
+            bb_ok = True
+            if bb_val is not None:
+                lower, mid, upper = bb_val
+                half = upper - mid
+                if half > 0:
+                    bb_ok = ((mid - c_price) / half) >= 0.45
+            if rsi_ok and bb_ok:
+                tag = f"RSI:{rsi_val:.0f}" if rsi_val is not None else "BB"
+                return "call", tag
+
+        return None, ""
+
+    async def pulse_auto_hunter_loop(self):
+        """
+        حلقة القنص السريع:
+        - لا تفتح صفقة جديدة طالما هناك صفقة نشطة أو تدبيل جارٍ (تنتظر اكتمالها ونشر النتيجة في القناة).
+        - فور انتهاء الصفقة وتدبيلاتها وإرسال النتيجة، تبدأ مباشرةً بالبحث السريع عبر جميع الأزواج والعملات.
+        """
+        hunt_idx = 0
+        while True:
+            await asyncio.sleep(0.35)
+            if not self.is_running or self.bot_engine_mode != "PULSE":
+                continue
+            if not self.ws or not self.authenticated:
+                continue
+            if self.check_and_enforce_limits():
+                continue
+
+            if self.active_trades:
+                continue
+
+            all_pairs = list(dict.fromkeys(
+                self.assets_by_cat["CURRENCIES"] + self.assets_by_cat["CRYPTO"] + self.assets_by_cat["STOCKS"]
+            ))
+            eligible_pairs = [p for p in all_pairs if self.is_pair_eligible(p)[0]]
+            if not eligible_pairs:
+                continue
+
+            pair = eligible_pairs[hunt_idx % len(eligible_pairs)]
+            hunt_idx += 1
+
+            await self.ensure_subscribed(pair)
+            if len(self.candles.get(pair, {})) < 16 and self.ws:
+                self.req_index += 1
+                try:
+                    await self.ws.send(f'42["changeSymbol",{{"asset":"{pair}","period":60}}]')
+                    await self.ws.send(f'42["loadHistoryPeriod",{json.dumps({"asset": pair, "index": self.req_index, "time": int(self.get_server_now()), "offset": 3600, "period": 60})}]')
+                except Exception:
+                    continue
+                await asyncio.sleep(0.45)
+
+            setup_dir, setup_info = self.evaluate_pulse_setup(pair)
+            if setup_dir is not None and not self.active_trades and self.is_running:
+                sig_sym = self.format_signal_symbol(pair)
+                now_str = datetime.now(tz=TZ_UTC3).strftime("%H:%M:%S")
+                dir_block = (
+                    "┃ 🔴 <b>PUT DOWN 📉</b>\n┃ 📌 إذا أغلقت خضراء 🟢 ⬅️ بيع"
+                    if setup_dir == "put"
+                    else "┃ 🟢 <b>CALL UP 📈</b>\n┃ 📌 إذا أغلقت حمراء 🔴 ⬅️ شراء"
+                )
+                pulse_card = (
+                    f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
+                    f"┃ ⚡ <b>قنص سريع (Pulse • {setup_info})</b>\n"
+                    f"┃ 🏛 <code>{sig_sym}</code>\n"
+                    f"┃ ⏰ Entry  <code>{now_str}</code> [UTC+3]\n"
+                    f"┃ ⏱ Expiry  M1\n"
+                    f"{dir_block}\n"
+                    f"╰━━━━━━━━━━━━━━━╯"
+                )
+                posted_uid = self.enqueue_new_signal(pulse_card)
+                cur_minute_bucket = (int(self.get_server_now()) // 60) * 60
+                log("PULSE_HUNT", f"⚡ اقتناص سريع على {sig_sym} ({setup_dir.upper()} | {setup_info}) — دخول فوري")
+                await self.open_trade(
+                    pair,
+                    setup_dir,
+                    g_idx=0,
+                    p_idx=0,
+                    trade_minute=cur_minute_bucket,
+                    signal_uid=posted_uid,
+                    cycle_base=self.get_current_entry_base(source="PULSE"),
+                    trade_source="PULSE"
+                )
+
     async def run(self):
         headers = {
             "Origin": "https://pocketoption.com",
@@ -4217,6 +4545,7 @@ class AboodControlBot:
             asyncio.create_task(self.channel_sender_worker())
             asyncio.create_task(self.telegram_polling_loop())
             asyncio.create_task(self.telethon_channel_listener_loop())
+            asyncio.create_task(self.pulse_auto_hunter_loop())
             asyncio.create_task(self.precision_entry_watcher())
             asyncio.create_task(self.daily_midnight_stats_scheduler())
 
