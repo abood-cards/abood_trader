@@ -38,14 +38,17 @@ TG_API_ID = os.getenv("TG_API_ID", "").strip()
 TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
 TG_SESSION_STRING = os.getenv("TG_SESSION_STRING", "").strip()
 
-# المتغير الثابت للفحص والدخول قبل إغلاق الشمعة/الصفقة بأجزاء الثانية (0.1 = 100 مللي ثانية)
-DEFAULT_LEAD_SECONDS = 0.1
+# المتغير الثابت للفحص والدخول قبل إغلاق الشمعة/الصفقة بأجزاء الثانية
+DEFAULT_LEAD_SECONDS = 0.08
 
 # تعويض فارق أجزاء الثانية بين ساعة Render وساعة سيرفر Pocket Option
-SERVER_CLOCK_OFFSET = 0.75
+SERVER_CLOCK_OFFSET = 0.0
 
-# تأخير إضافي بأجزاء الثانية لضبط لحظة التدبيلة بدقة ومنع تقدمها ثانية كاملة
-MARTINGALE_OFFSET = 0.05
+# إزاحة تأخير بسيطة بالملي ثانية لدخول إشارات القناة في بداية الشمعة الجديدة تماماً (00.0xx) دون التقدم للثانية 59
+SIGNAL_ENTRY_OFFSET = 0.25
+
+# تأخير إضافي بأجزاء الثانية لضبط لحظة التدبيلة بدقة
+MARTINGALE_OFFSET = 0.0
 
 # جلسة الديمو الافتراضية (تُقرأ من Render Environment Variables)
 DEFAULT_AUTH_FRAME = os.getenv(
@@ -1898,6 +1901,23 @@ class AboodControlBot:
             if not (s["asset"] == asset_sym and abs(s["entry_epoch_utc"] - parsed["entry_epoch_utc"]) < 5)
         ]
 
+        # إرسال بطاقة الصفقة فوراً في نفس لحظة الاستلام إلى قناتك الخاصة (CHANNEL_ID) بنفس تنسيق الشطرنج
+        sig_sym_clean = self.format_signal_symbol(asset_sym)
+        if parsed["direction"] == "put":
+            dir_block = "┃ 🔴 <b>PUT DOWN 📉</b>\n┃ 📌 إذا أغلقت خضراء 🟢 ⬅️ بيع"
+        else:
+            dir_block = "┃ 🟢 <b>CALL UP 📈</b>\n┃ 📌 إذا أغلقت حمراء 🔴 ⬅️ شراء"
+
+        channel_signal_card = (
+            f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
+            f"┃ 🏛 <code>{sig_sym_clean}</code>\n"
+            f"┃ ⏰ Entry  <code>{parsed['entry_time_utc3_str']}</code> [UTC+3]\n"
+            f"┃ ⏱ Expiry  M1\n"
+            f"{dir_block}\n"
+            f"╰━━━━━━━━━━━━━━━╯"
+        )
+        posted_sig_uid = self.enqueue_new_signal(channel_signal_card)
+
         sig_item = {
             "asset": asset_sym,
             "base_code": parsed["base_code"],
@@ -1905,7 +1925,8 @@ class AboodControlBot:
             "direction": parsed["direction"],
             "entry_epoch_utc": parsed["entry_epoch_utc"],
             "entry_time_utc3_str": parsed["entry_time_utc3_str"],
-            "tz_label": parsed["tz_label"]
+            "tz_label": parsed["tz_label"],
+            "signal_uid": posted_sig_uid
         }
         self.sig_pending_queue.append(sig_item)
         self.refresh_mode_state()
@@ -1913,13 +1934,7 @@ class AboodControlBot:
         dir_ar = "🟢 صعود CALL" if parsed["direction"] == "call" else "🔴 هبوط PUT"
         log(
             "SIG_QUEUED",
-            f"📥 جدولة إشارة قناة | {asset_sym} | {dir_ar} | الدخول: {parsed['entry_time_utc3_str']} [UTC+3] (متبقي {max(0.0, rem_sec):.1f}ث)"
-        )
-        await self.send_admin(
-            f"📥 <b>تم استلام وجدولة إشارة جديدة:</b>\n"
-            f"🏛 <b>الأصل:</b> <code>{self.format_signal_symbol(asset_sym)}</code>\n"
-            f"🎯 <b>الاتجاه:</b> {dir_ar}\n"
-            f"⏰ <b>وقت الدخول الدقيق:</b> <code>{parsed['entry_time_utc3_str']}</code> [UTC+3] (محوّل من {parsed['tz_label']})"
+            f"📥 نشر وجدولة إشارة في القناة | {asset_sym} | {dir_ar} | الدخول: {parsed['entry_time_utc3_str']} [UTC+3] (متبقي {max(0.0, rem_sec):.2f}ث)"
         )
 
     # ==========================================
@@ -3215,18 +3230,8 @@ class AboodControlBot:
         dir_text = "🟢 CALL UP 📈" if direction == "call" else "🔴 PUT DOWN 📉"
 
         if trade_source == "SIGNALS":
-            if g_idx == 0 and not is_draw_retry and signal_uid is None:
-                entry_dt_str = datetime.fromtimestamp(trade_minute - self.server_hour_shift, tz=TZ_UTC3).strftime("%H:%M:%S") if trade_minute > 0 else datetime.now(tz=TZ_UTC3).strftime("%H:%M:%S")
-                sig_card = (
-                    f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
-                    f"┃ 📡 <b>إشارة قناة خارجية</b>\n"
-                    f"┃ 🏛 <code>{sig_sym}</code>\n"
-                    f"┃ ⏰ Entry  <code>{entry_dt_str}</code> [UTC+3]\n"
-                    f"┃ ⏱ Expiry  M1\n"
-                    f"┃ {dir_text}\n"
-                    f"╰━━━━━━━━━━━━━━━╯"
-                )
-                signal_uid = self.enqueue_new_signal(sig_card)
+            # البطاقة نُشرت مسبقاً في القناة لحظة استلام الإشارة، ولا نرسل رسالة "تم الدخول"
+            pass
         elif is_cont_entry:
             cont_msg = (
                 f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
@@ -3336,7 +3341,7 @@ class AboodControlBot:
                 earliest_minute = min(c["target_minute"] for c in self.locked_candidates)
                 deadlines.append((earliest_minute + 60.0 + SERVER_CLOCK_OFFSET - self.entry_lead_seconds) - server_now)
             if self.sig_pending_queue:
-                earliest_sig = min(s["entry_epoch_utc"] for s in self.sig_pending_queue)
+                earliest_sig = min(s["entry_epoch_utc"] + SIGNAL_ENTRY_OFFSET for s in self.sig_pending_queue)
                 deadlines.append(earliest_sig - now_utc)
 
             min_remaining = min(deadlines)
@@ -3563,7 +3568,7 @@ class AboodControlBot:
             # 2) فحص ودخول إشارات القناة الخارجية في بداية الشمعة المحددة بالملي ثانية
             # ========================================================
             if self.sig_pending_queue and self.is_running and self.bot_engine_mode == "SIGNALS":
-                due_sigs = [s for s in self.sig_pending_queue if now_utc >= s["entry_epoch_utc"]]
+                due_sigs = [s for s in self.sig_pending_queue if now_utc >= (s["entry_epoch_utc"] + SIGNAL_ENTRY_OFFSET)]
                 for sig_item in due_sigs:
                     if sig_item in self.sig_pending_queue:
                         self.sig_pending_queue.remove(sig_item)
@@ -3581,7 +3586,7 @@ class AboodControlBot:
                         g_idx=0,
                         p_idx=0,
                         trade_minute=exact_candle_start,
-                        signal_uid=None,
+                        signal_uid=sig_item.get("signal_uid"),
                         cycle_base=self.get_current_entry_base(source="SIGNALS"),
                         trade_source="SIGNALS"
                     )
