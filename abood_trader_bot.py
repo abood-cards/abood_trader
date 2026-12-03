@@ -3524,7 +3524,7 @@ class AboodControlBot:
 
     async def precision_entry_watcher(self):
         while True:
-            if not self.is_running or (not self.locked_candidates and not self.active_trades and not self.sig_pending_queue):
+            if not self.is_running or (not self.locked_candidates and not self.active_trades and not self.sig_pending_queue and not self.pulse_pending_signal):
                 await asyncio.sleep(0.02)
                 continue
 
@@ -3545,7 +3545,7 @@ class AboodControlBot:
                 earliest_sig = min(s["entry_epoch_utc"] + SIGNAL_ENTRY_OFFSET for s in self.sig_pending_queue)
                 deadlines.append(earliest_sig - now_utc)
             if self.pulse_pending_signal:
-                deadlines.append((self.pulse_pending_signal["target_entry_srv"] + SIGNAL_ENTRY_OFFSET) - server_now)
+                deadlines.append((self.pulse_pending_signal.get("target_entry_epoch", self.pulse_pending_signal["target_entry_srv"]) + SIGNAL_ENTRY_OFFSET) - now_utc)
 
             min_remaining = min(deadlines)
             if min_remaining > 1.5:
@@ -3800,10 +3800,13 @@ class AboodControlBot:
             # ========================================================
             if self.pulse_pending_signal and self.is_running and self.bot_engine_mode == "PULSE":
                 ps = self.pulse_pending_signal
-                if server_now >= (ps["target_entry_srv"] + SIGNAL_ENTRY_OFFSET):
+                trig_ep = ps.get("target_entry_epoch", ps["target_entry_srv"]) + SIGNAL_ENTRY_OFFSET
+                if now_utc >= trig_ep:
                     self.pulse_pending_signal = None
+                    self.refresh_mode_state()
                     if not self.check_and_enforce_limits() and not self.active_trades:
                         exact_min = int(ps["target_entry_srv"])
+                        log("PULSE_EXEC", f"⚡ تنفيذ صفقة القنص السريع {ps['asset']} في بداية الشمعة ({ps['entry_time_utc3_str']})")
                         await self.open_trade(
                             ps["asset"],
                             ps["direction"],
@@ -4562,10 +4565,13 @@ class AboodControlBot:
                     f"╰━━━━━━━━━━━━━━━╯"
                 )
                 posted_uid = self.enqueue_new_signal(pulse_card)
+                now_ep = time.time()
+                next_ep = float(((int(now_ep) // 60) + 1) * 60)
                 self.pulse_pending_signal = {
                     "asset": pair,
                     "direction": setup_dir,
                     "setup_info": setup_info,
+                    "target_entry_epoch": next_ep,
                     "target_entry_srv": next_candle_start_srv,
                     "entry_time_utc3_str": entry_time_str,
                     "signal_uid": posted_uid
