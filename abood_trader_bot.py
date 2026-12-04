@@ -268,6 +268,69 @@ def parse_external_signal_message(text: str, now_utc3: datetime) -> dict | None:
 # ==========================================
 # دوال حساب المؤشرات الفنية (بدون مكتبات خارجية)
 # ==========================================
+def parse_future_signals_batch(text: str, now_utc3: datetime) -> list[dict]:
+    """
+    يحلل رسائل الإشارات المستقبلية المجمعة (1M و 15M وغيرها) بتوقيت المنصة +3:
+    مثال:
+    EURUSD 14:01 1M
+    CALL ⬆️
+    أو:
+    EURGBP-OTC 13:09 1M
+    PUT ⬇️
+    أو:
+    USDJPY 15:00 15M
+    PUT ⬇️
+    """
+    if not text:
+        return []
+
+    results = []
+    pattern = re.compile(
+        r'(#?[A-Z]{2,6}/?[A-Z]{2,6}(?:[\s\-_]*OTC)?)\s+'
+        r'(\d{1,2}):(\d{2})(?::(\d{2}))?\s+'
+        r'(?:(\d{1,2})\s*M|M\s*(\d{1,2}))\s*'
+        r'[^A-Za-z0-9]*(CALL|PUT)',
+        re.IGNORECASE
+    )
+
+    for m in pattern.finditer(text):
+        raw_pair = m.group(1).upper().strip()
+        hh = int(m.group(2))
+        mm = int(m.group(3))
+        ss = int(m.group(4) or "0")
+        dur_mins = int(m.group(5) or m.group(6) or "1")
+        direction = m.group(7).lower()
+
+        if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+            continue
+        if dur_mins <= 0 or dur_mins > 60:
+            dur_mins = 1
+
+        clean_pair = raw_pair.replace("/", "").replace(" ", "").replace("-", "_")
+        is_otc = "OTC" in clean_pair
+        base_code = re.sub(r'_?OTC$', '', clean_pair)
+        po_symbol = f"{base_code}_otc" if is_otc else base_code
+
+        target_dt = now_utc3.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+        if (now_utc3 - target_dt).total_seconds() > 43200:
+            target_dt += timedelta(days=1)
+
+        entry_epoch_utc = target_dt.timestamp()
+        results.append({
+            "raw_pair": raw_pair,
+            "base_code": base_code,
+            "po_symbol": po_symbol,
+            "is_otc": is_otc,
+            "direction": direction,
+            "duration_sec": dur_mins * 60,
+            "duration_label": f"{dur_mins}M",
+            "entry_time_utc3_str": target_dt.strftime("%H:%M:%S"),
+            "entry_epoch_utc": entry_epoch_utc
+        })
+
+    return results
+
+
 def calc_rsi(closes: list[float], period: int = 14) -> float | None:
     if len(closes) < period + 1:
         return None
@@ -355,6 +418,18 @@ class AboodControlBot:
         self.pulse_stoch_os = 23.0
         self.pulse_min_body_ratio = 0.33
         self.pulse_entry_extra_delay = 0.35
+
+        # ==========================================
+        # إعدادات وضع الإشارات المستقبلية (FUTURE MODE — 1M & 15M)
+        # ==========================================
+        self.future_base_amount = 10.0
+        self.future_mtg_steps = 1  # تدبيلة واحدة افتراضيًا كما طلبت
+        self.future_mtg_multiplier = 2.0
+        self.future_entry_delay = 0.25
+        self.future_pending_queue = []
+        self.future_stats_date = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
+        self.future_daily_records = []
+        self.future_total_turnover = 0.0
 
         # الإعدادات الأساسية المشتركة (الحسابات + الحدود الدقيقة + التعزيز الذكي)
         self.is_running = False
@@ -527,8 +602,18 @@ class AboodControlBot:
                 self.pulse_min_body_ratio = float(st.get("pulse_min_body_ratio", 0.33))
                 self.pulse_entry_extra_delay = float(st.get("pulse_entry_extra_delay", 0.35))
 
+                if st.get("future_stats_date") == today_str:
+                    self.future_stats_date = today_str
+                    self.future_daily_records = list(st.get("future_daily_records", []))
+                    self.future_total_turnover = float(st.get("future_total_turnover", 0.0))
+
+                self.future_base_amount = float(st.get("future_base_amount", 10.0))
+                self.future_mtg_steps = int(st.get("future_mtg_steps", 1))
+                self.future_mtg_multiplier = float(st.get("future_mtg_multiplier", 2.0))
+                self.future_entry_delay = float(st.get("future_entry_delay", 0.25))
+
                 saved_engine = str(st.get("bot_engine_mode", "CHESS")).upper()
-                self.bot_engine_mode = saved_engine if saved_engine in ("CHESS", "SIGNALS", "PULSE") else "CHESS"
+                self.bot_engine_mode = saved_engine if saved_engine in ("CHESS", "SIGNALS", "PULSE", "FUTURE") else "CHESS"
                 self.sig_base_amount = float(st.get("sig_base_amount", 10.0))
                 self.sig_mtg_steps = int(st.get("sig_mtg_steps", 2))
                 self.sig_mtg_multiplier = float(st.get("sig_mtg_multiplier", 2.0))
@@ -571,9 +656,16 @@ class AboodControlBot:
                     "sig_stats_date": self.sig_stats_date,
                     "sig_daily_records": self.sig_daily_records,
                     "sig_total_turnover": self.sig_total_turnover,
+                    "future_base_amount": self.future_base_amount,
+                    "future_mtg_steps": self.future_mtg_steps,
+                    "future_mtg_multiplier": self.future_mtg_multiplier,
+                    "future_entry_delay": self.future_entry_delay,
                     "pulse_stats_date": self.pulse_stats_date,
                     "pulse_daily_records": self.pulse_daily_records,
                     "pulse_total_turnover": self.pulse_total_turnover,
+                    "future_stats_date": self.future_stats_date,
+                    "future_daily_records": self.future_daily_records,
+                    "future_total_turnover": self.future_total_turnover,
                     "limits_enabled": self.limits_enabled,
                     "profit_limit": self.profit_limit,
                     "loss_limit": self.loss_limit,
@@ -1033,6 +1125,12 @@ class AboodControlBot:
             self.pulse_total_turnover = 0.0
             self._save_bot_state()
             log("PULSE_STATS", "تم تصفير إحصائيات القنص السريع بالكامل 🗑️")
+        elif self.bot_engine_mode == "FUTURE":
+            self.future_stats_date = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
+            self.future_daily_records.clear()
+            self.future_total_turnover = 0.0
+            self._save_bot_state()
+            log("FUTURE_STATS", "تم تصفير إحصائيات الإشارات المستقبلية بالكامل 🗑️")
         else:
             self.stats_date = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
             self.daily_records.clear()
@@ -1062,6 +1160,16 @@ class AboodControlBot:
                 "result": "WIN" if is_win else "LOSS",
                 "step": attempt_num
             })
+        elif trade_source == "FUTURE":
+            if today_str != self.future_stats_date:
+                self.future_stats_date = today_str
+                self.future_daily_records.clear()
+                self.future_total_turnover = 0.0
+            self.future_daily_records.append({
+                "pair": pair_name,
+                "result": "WIN" if is_win else "LOSS",
+                "step": attempt_num
+            })
         else:
             if today_str != self.stats_date:
                 self.stats_date = today_str
@@ -1084,6 +1192,10 @@ class AboodControlBot:
             records = self.pulse_daily_records
             turnover_val = self.pulse_total_turnover
             title_badge = "⚡ إحصائيات القنص السريع (Pulse Sniper)"
+        elif src == "FUTURE":
+            records = self.future_daily_records
+            turnover_val = self.future_total_turnover
+            title_badge = "🗓️ إحصائيات الإشارات المستقبلية (Future)"
         else:
             records = self.daily_records
             turnover_val = self.total_turnover
@@ -1232,6 +1344,8 @@ class AboodControlBot:
             orig = self.sig_base_amount
         elif src == "PULSE":
             orig = self.pulse_base_amount
+        elif src == "FUTURE":
+            orig = self.future_base_amount
         else:
             orig = self.base_amount
         if self.boost_enabled and self.in_boost_recovery:
@@ -1241,9 +1355,13 @@ class AboodControlBot:
     def get_trade_ladder(self, custom_base: float | None = None, source: str | None = None) -> list[float]:
         src = source or self.bot_engine_mode
         active_base = custom_base if custom_base is not None else self.get_current_entry_base(source=src)
-        if src in ("SIGNALS", "PULSE"):
-            steps_cfg = self.sig_mtg_steps if src == "SIGNALS" else self.pulse_mtg_steps
-            mult_cfg = self.sig_mtg_multiplier if src == "SIGNALS" else self.pulse_mtg_multiplier
+        if src in ("SIGNALS", "PULSE", "FUTURE"):
+            if src == "SIGNALS":
+                steps_cfg, mult_cfg = self.sig_mtg_steps, self.sig_mtg_multiplier
+            elif src == "PULSE":
+                steps_cfg, mult_cfg = self.pulse_mtg_steps, self.pulse_mtg_multiplier
+            else:
+                steps_cfg, mult_cfg = self.future_mtg_steps, self.future_mtg_multiplier
             total_attempts = 1 + max(0, steps_cfg)
             mult = max(0.1, mult_cfg)
             ladder = []
@@ -1285,7 +1403,7 @@ class AboodControlBot:
     def refresh_mode_state(self):
         if self.active_trades:
             self.mode = "IN_TRADE"
-        elif self.locked_candidates or self.sig_pending_queue or self.pulse_pending_signal:
+        elif self.locked_candidates or self.sig_pending_queue or self.pulse_pending_signal or self.future_pending_queue:
             self.mode = "LOCKED"
         else:
             self.mode = "SCANNING"
@@ -1319,6 +1437,8 @@ class AboodControlBot:
         self.locked_candidates.clear()
         self.sig_pending_queue.clear()
         self.pulse_pending_signal = None
+        if "إيقاف" in reason or "حد" in reason:
+            self.future_pending_queue.clear()
         self.active_trades.clear()
         self.global_step_index = 0
         self.pending_martingale_steps.clear()
@@ -1347,6 +1467,10 @@ class AboodControlBot:
             "text": "✅ ⚡ القنص السريع" if self.bot_engine_mode == "PULSE" else "⚡ القنص السريع",
             "callback_data": "switch_engine_PULSE"
         }
+        future_tab_btn = {
+            "text": "✅ 🗓️ المستقبلية" if self.bot_engine_mode == "FUTURE" else "🗓️ المستقبلية",
+            "callback_data": "switch_engine_FUTURE"
+        }
 
         mode_btn = (
             {"text": "🧪 الحساب: تجريبي (Demo)", "callback_data": "toggle_account_mode"}
@@ -1370,7 +1494,9 @@ class AboodControlBot:
             return {
                 "inline_keyboard": [
                     [toggle_btn, {"text": "📡 تحديث الحالة", "callback_data": "cmd_status"}],
-                    [chess_tab_btn, signals_tab_btn, pulse_tab_btn],
+                    [chess_tab_btn, signals_tab_btn],
+                [pulse_tab_btn, future_tab_btn],
+                    [pulse_tab_btn, future_tab_btn],
                     [mode_btn, {"text": "👤 إدارة الحسابات", "callback_data": "menu_accounts"}],
                     [limits_btn, {"text": "⚙️ ضبط الحدود", "callback_data": "menu_limits"}],
                     [
@@ -1398,7 +1524,9 @@ class AboodControlBot:
             return {
                 "inline_keyboard": [
                     [toggle_btn, {"text": "📡 تحديث الحالة", "callback_data": "cmd_status"}],
-                    [chess_tab_btn, signals_tab_btn, pulse_tab_btn],
+                    [chess_tab_btn, signals_tab_btn],
+                [pulse_tab_btn, future_tab_btn],
+                    [pulse_tab_btn, future_tab_btn],
                     [mode_btn, {"text": "👤 إدارة الحسابات", "callback_data": "menu_accounts"}],
                     [limits_btn, {"text": "⚙️ ضبط الحدود", "callback_data": "menu_limits"}],
                     [
@@ -1419,6 +1547,40 @@ class AboodControlBot:
                         {"text": "📢 نشر بالقناة", "callback_data": "stats_publish"}
                     ],
                     [
+                        {"text": "🗑️ تصفير الإحصائيات", "callback_data": "stats_reset"}
+                    ]
+                ]
+            }
+
+        # لوحة إعدادات وضع الإشارات المستقبلية (FUTURE)
+        if self.bot_engine_mode == "FUTURE":
+            fmult_lbl = f"×{self.future_mtg_multiplier:g}" + (" (ثابت)" if self.future_mtg_multiplier == 1 else "")
+            return {
+                "inline_keyboard": [
+                    [toggle_btn, {"text": "📡 تحديث الحالة", "callback_data": "cmd_status"}],
+                    [chess_tab_btn, signals_tab_btn],
+                    [pulse_tab_btn, future_tab_btn],
+                    [mode_btn, {"text": "👤 إدارة الحسابات", "callback_data": "menu_accounts"}],
+                    [limits_btn, {"text": "⚙️ ضبط الحدود", "callback_data": "menu_limits"}],
+                    [
+                        {"text": "📥 تزويد/لصق الإشارات المستقبلية", "callback_data": "future_add_batch"},
+                        {"text": f"📋 المجدولة ({len(self.future_pending_queue)})", "callback_data": "future_view_queue"}
+                    ],
+                    [
+                        {"text": f"💵 الأساسي (${self.future_base_amount:g})", "callback_data": "set_future_amount"},
+                        {"text": f"🔁 التدبيلات ({self.future_mtg_steps})", "callback_data": "set_future_steps"}
+                    ],
+                    [
+                        {"text": f"✖️ حجم التدبيل ({fmult_lbl})", "callback_data": "set_future_mult"},
+                        {"text": f"⏱ التأخير (+{self.future_entry_delay:g}ث)", "callback_data": "set_future_delay"}
+                    ],
+                    [boost_btn, {"text": "⚙️ ضبط التعزيز", "callback_data": "menu_boost"}],
+                    [
+                        {"text": "📊 إحصائيات المستقبلية", "callback_data": "stats_preview"},
+                        {"text": "📢 نشر بالقناة", "callback_data": "stats_publish"}
+                    ],
+                    [
+                        {"text": "🗑️ مسح الجدول المجدول", "callback_data": "future_clear_queue"},
                         {"text": "🗑️ تصفير الإحصائيات", "callback_data": "stats_reset"}
                     ]
                 ]
@@ -1463,6 +1625,7 @@ class AboodControlBot:
             "inline_keyboard": [
                 [toggle_btn, {"text": "📡 تحديث الحالة", "callback_data": "cmd_status"}],
                 [chess_tab_btn, signals_tab_btn],
+                [pulse_tab_btn, future_tab_btn],
                 [mode_btn, {"text": "👤 إدارة الحسابات", "callback_data": "menu_accounts"}],
                 [limits_btn, {"text": "⚙️ ضبط الحدود", "callback_data": "menu_limits"}],
                 [strict_chess_btn, sixth_btn],
@@ -1538,6 +1701,50 @@ class AboodControlBot:
             f"🕯️ <b>الحد الأدنى لجسم الشمعة:</b> <code>{int(self.pulse_min_body_ratio * 100)}%</code> من المدى الكلي\n"
             f"🌊 <b>فلتر السيولة ATR (14):</b> <code>0.35x – 3.2x</code> (مفعّل تلقائيًا)\n"
             f"⏱ <b>إزاحة تأخير الدخول:</b> <code>+{self.pulse_entry_extra_delay:g} ثانية</code> بعد بداية الدقيقة"
+        )
+
+    async def ingest_future_signals_text(self, text: str):
+        now_utc3 = datetime.now(tz=TZ_UTC3)
+        parsed_list = parse_future_signals_batch(text, now_utc3)
+        if not parsed_list:
+            await self.send_admin("⚠️ لم يتم العثور على إشارات مستقبلية بصيغة صحيحة في هذه الرسالة. تأكد من وجود الزوج والوقت والمدة (مثل: <code>EURUSD 14:01 1M CALL</code>).")
+            return
+
+        now_ep = time.time()
+        added_1m = 0
+        added_15m = 0
+        skipped_past = 0
+
+        for item in parsed_list:
+            if item["entry_epoch_utc"] < (now_ep - 5.0):
+                skipped_past += 1
+                continue
+            is_dup = any(
+                (q["base_code"] == item["base_code"] and q["is_otc"] == item["is_otc"] and abs(q["entry_epoch_utc"] - item["entry_epoch_utc"]) < 2 and q["duration_sec"] == item["duration_sec"])
+                for q in self.future_pending_queue
+            )
+            if not is_dup:
+                self.future_pending_queue.append(item)
+                if item["duration_sec"] == 60:
+                    added_1m += 1
+                else:
+                    added_15m += 1
+
+        self.future_pending_queue.sort(key=lambda x: x["entry_epoch_utc"])
+        self.refresh_mode_state()
+
+        total_q = len(self.future_pending_queue)
+        c_1m = sum(1 for x in self.future_pending_queue if x["duration_sec"] == 60)
+        c_15m = sum(1 for x in self.future_pending_queue if x["duration_sec"] > 60)
+        past_note = f"\n⚠️ تم تجاوز <code>{skipped_past}</code> صفقة انتهى وقتها مسبقًا." if skipped_past > 0 else ""
+
+        await self.send_admin(
+            f"✅ <b>تم فرز وإضافة الإشارات المستقبلية بنجاح!</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"➕ <b>المضاف من هذه الرسالة:</b> <code>{added_1m + added_15m}</code> صفقة (1M: <code>{added_1m}</code> | 15M: <code>{added_15m}</code>)\n"
+            f"📋 <b>إجمالي الجدول النشط الآن:</b> <code>{total_q}</code> صفقة (1M: <code>{c_1m}</code> | 15M: <code>{c_15m}</code>){past_note}\n"
+            f"<i>يمكنك إرسال أو توجيه بقية الرسائل الآن، أو الضغط على «▶️ بدء التداول».</i>",
+            self.build_main_keyboard()
         )
 
     def build_limits_keyboard(self) -> dict:
@@ -1891,6 +2098,56 @@ class AboodControlBot:
                 f"🛡️ <b>وضع التعزيز:</b> {boost_status}"
             )
 
+        # لوحة وضع الإشارات المستقبلية (FUTURE)
+        if self.bot_engine_mode == "FUTURE":
+            f_ladder = self.get_trade_ladder(source="FUTURE")
+            f_ladder_str = " ⬅️ ".join(f"${x}" for x in f_ladder)
+            f_total = len(self.future_daily_records)
+            f_wins = sum(1 for r in self.future_daily_records if r["result"] == "WIN")
+            f_rate = (f_wins / f_total * 100.0) if f_total > 0 else 0.0
+            f_turn = format_money(self.future_total_turnover)
+            fmult_desc = (
+                f"<code>×{self.future_mtg_multiplier:g}</code> (مبلغ ثابت)"
+                if self.future_mtg_multiplier == 1
+                else f"<code>×{self.future_mtg_multiplier:g}</code> (<code>{f_ladder_str}</code>)"
+            )
+            sorted_q = sorted(self.future_pending_queue, key=lambda x: x["entry_epoch_utc"])
+            c_1m = sum(1 for x in sorted_q if x["duration_sec"] == 60)
+            c_15m = sum(1 for x in sorted_q if x["duration_sec"] > 60)
+
+            if self.active_trades:
+                t_names = " | ".join(
+                    f"{self.format_signal_symbol(t['asset'])} (${t['amount']})" for t in self.active_trades
+                )
+                f_act = f"⚡ صفقات نشطة: {t_names} | متبقي بالجدول: {len(sorted_q)}"
+            elif sorted_q:
+                nxt = sorted_q[0]
+                same_time_cnt = sum(1 for x in sorted_q if abs(x["entry_epoch_utc"] - nxt["entry_epoch_utc"]) < 2)
+                multi_note = f" (+{same_time_cnt - 1} متزامنة)" if same_time_cnt > 1 else ""
+                f_act = f"⏳ القادمة: <code>{nxt['raw_pair']}</code> ({nxt['duration_label']}) الساعة <code>{nxt['entry_time_utc3_str']}</code>{multi_note}"
+            else:
+                f_act = "📥 أرسل أو الصق رسائل الإشارات المستقبلية هنا لفرزها وجدولتها فورًا"
+
+            return (
+                f"🗓️ <b>لوحة إدارة عبود تريدينج — الإشارات المستقبلية</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"⚙️ <b>الحالة:</b> {status_icon}\n"
+                f"👤 <b>الحساب النشط:</b> <b>{safe_acc_name}</b> (<code>{acc['uid']}</code>)\n"
+                f"🎛 <b>نوع الحساب:</b> {acc_mode_str}\n"
+                f"💰 <b>{bal_label}:</b> <code>{bal_str}</code>\n"
+                f"🌐 <b>السيرفر:</b> {conn_icon}\n"
+                f"📍 <b>النشاط:</b> {f_act}\n"
+                f"📋 <b>الصفقات المجدولة:</b> <code>{len(sorted_q)}</code> صفقة (1M: <code>{c_1m}</code> | 15M: <code>{c_15m}</code>)\n"
+                f"📊 <b>إحصائيات المستقبلية اليوم:</b> <code>{f_wins}/{f_total}</code> ({f_rate:.1f}%)\n"
+                f"💵 <b>عائد تداول المستقبلية:</b> <code>${f_turn}</code>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"💵 <b>المبلغ الأساسي:</b> <code>${self.future_base_amount:g}</code>\n"
+                f"🔁 <b>عدد التدبيلات:</b> <code>{self.future_mtg_steps}</code> (تدبيلة واحدة افتراضيًا)\n"
+                f"✖️ <b>حجم التدبيل:</b> {fmult_desc}\n"
+                f"🎯 <b>الحدود (ربح/خسارة):</b> {limits_status}\n"
+                f"🛡️ <b>وضع التعزيز:</b> {boost_status}"
+            )
+
         # لوحة وضع استراتيجية الشطرنج (CHESS)
         ladder = self.get_trade_ladder(source="CHESS")
         ladder_str = " ⬅️ ".join(f"${x}" for x in ladder)
@@ -2209,7 +2466,7 @@ class AboodControlBot:
                         # التبديل الجانبي بين استراتيجية الشطرنج وقناة الإشارات
                         if data.startswith("switch_engine_"):
                             target_engine = data.replace("switch_engine_", "")
-                            if target_engine in ("CHESS", "SIGNALS", "PULSE") and target_engine != self.bot_engine_mode:
+                            if target_engine in ("CHESS", "SIGNALS", "PULSE", "FUTURE") and target_engine != self.bot_engine_mode:
                                 self.bot_engine_mode = target_engine
                                 self.awaiting_input = None
                                 self.full_reset_to_scanning(f"التبديل إلى {target_engine}")
@@ -2291,6 +2548,50 @@ class AboodControlBot:
                         elif data == "set_pulse_delay":
                             self.awaiting_input = "PULSE_DELAY"
                             await self.send_admin("⏱ أرسل تأخير الدخول الإضافي بالثواني (مثال: <code>0.35</code> أو <code>0.45</code>):")
+                            continue
+                        elif data == "future_add_batch":
+                            self.awaiting_input = "FUTURE_BATCH_INPUT"
+                            await self.send_admin(
+                                "📥 <b>تزويد البوت بالإشارات المستقبلية:</b>\n"
+                                "أرسل الآن أو وجّه (Forward) رسائل الإشارات المستقبلية (الرسالة الأولى والثانية والثالثة الواحدة تلو الأخرى أو مجتمعة)؛ "
+                                "وسيقوم البوت بفرز جميع صفقات <b>1M</b> و <b>15M</b> وترتيبها زمنيًا تلقائيًا:"
+                            )
+                            continue
+                        elif data == "future_view_queue":
+                            sorted_q = sorted(self.future_pending_queue, key=lambda x: x["entry_epoch_utc"])
+                            if not sorted_q:
+                                await self.send_admin("📋 لا توجد صفقات مستقبلية مجدولة حاليًا.")
+                            else:
+                                lines_q = [
+                                    f"{i}. <code>{s['entry_time_utc3_str']}</code> | <b>{s['raw_pair']}</b> | <code>{s['duration_label']}</code> | {'🟢 CALL' if s['direction'] == 'call' else '🔴 PUT'}"
+                                    for i, s in enumerate(sorted_q, start=1)
+                                ]
+                                await self.send_admin(
+                                    f"📋 <b>جدول الإشارات المستقبلية المفرزة ({len(sorted_q)} صفقة):</b>\n"
+                                    f"━━━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines_q),
+                                    self.build_main_keyboard()
+                                )
+                            continue
+                        elif data == "future_clear_queue":
+                            self.future_pending_queue.clear()
+                            self.refresh_mode_state()
+                            await self.send_admin("🗑️ تم مسح جميع الإشارات المستقبلية المجدولة بنجاح.", self.build_main_keyboard())
+                            continue
+                        elif data == "set_future_amount":
+                            self.awaiting_input = "FUTURE_BASE_AMOUNT"
+                            await self.send_admin("💵 أرسل الآن <b>المبلغ الأساسي للإشارات المستقبلية</b> (مثال: <code>10</code>):")
+                            continue
+                        elif data == "set_future_steps":
+                            self.awaiting_input = "FUTURE_MTG_STEPS"
+                            await self.send_admin("🔁 أرسل الآن <b>عدد التدبيلات</b> للإشارات المستقبلية (مثال: <code>1</code> لتدبيلة واحدة أو <code>0</code> لبدون تدبيل):")
+                            continue
+                        elif data == "set_future_mult":
+                            self.awaiting_input = "FUTURE_MTG_MULT"
+                            await self.send_admin("✖️ أرسل الآن <b>حجم (مضاعف) التدبيل</b> للإشارات المستقبلية (مثال: <code>1</code> أو <code>2</code> أو <code>3</code>):")
+                            continue
+                        elif data == "set_future_delay":
+                            self.awaiting_input = "FUTURE_DELAY"
+                            await self.send_admin("⏱ أرسل تأخير الدخول بالثواني للإشارات المستقبلية (مثال: <code>0.25</code>):")
                             continue
                         elif data == "set_pulse_amount":
                             self.awaiting_input = "PULSE_BASE_AMOUNT"
@@ -2777,6 +3078,9 @@ class AboodControlBot:
                             continue
 
                         if fwd_chat and fwd_chat.get("type") == "channel":
+                            if self.bot_engine_mode == "FUTURE" and text and re.search(r'\d{1,2}:\d{2}\s+(?:\d{1,2}M|M\d{1,2})', text, re.IGNORECASE):
+                                await self.ingest_future_signals_text(text)
+                                continue
                             ch_id = fwd_chat.get("id")
                             ch_title = html.escape(fwd_chat.get("title", "القناة"))
                             if self.awaiting_input == "SIG_SOURCE_CHAT":
@@ -2834,6 +3138,73 @@ class AboodControlBot:
                             continue
 
                         # معالجة مدخلات إعدادات قناة الإشارات
+                        if self.awaiting_input == "FUTURE_BATCH_INPUT":
+                            await self.ingest_future_signals_text(text)
+                            continue
+                        elif self.awaiting_input == "FUTURE_BASE_AMOUNT":
+                            try:
+                                val = float(text.replace("$", ""))
+                                if val >= 1:
+                                    self.future_base_amount = val
+                                    if self.bot_engine_mode == "FUTURE":
+                                        self.effective_base_amount = (val + self.boost_increment) if self.in_boost_recovery else val
+                                    self._save_bot_state()
+                                    self.awaiting_input = None
+                                    f_lad = " ⬅️ ".join(f"${x}" for x in self.get_trade_ladder(source="FUTURE"))
+                                    await self.send_admin(
+                                        f"✅ تم ضبط <b>المبلغ الأساسي للإشارات المستقبلية</b> إلى <b>${val:g}</b>.\n"
+                                        f"🔁 سلم التدبيل: <code>{f_lad}</code>",
+                                        self.build_main_keyboard()
+                                    )
+                            except ValueError:
+                                await self.send_admin("⚠️ أرسل رقمًا صحيحًا (مثال: <code>10</code>):")
+                        elif self.awaiting_input == "FUTURE_MTG_STEPS":
+                            try:
+                                st = int(text)
+                                if 0 <= st <= 10:
+                                    self.future_mtg_steps = st
+                                    self._save_bot_state()
+                                    self.awaiting_input = None
+                                    f_lad = " ⬅️ ".join(f"${x}" for x in self.get_trade_ladder(source="FUTURE"))
+                                    await self.send_admin(
+                                        f"✅ تم ضبط <b>عدد التدبيلات للإشارات المستقبلية</b> إلى <b>{st}</b>.\n"
+                                        f"🔁 السلم: <code>{f_lad}</code>",
+                                        self.build_main_keyboard()
+                                    )
+                            except ValueError:
+                                await self.send_admin("⚠️ أرسل رقمًا صحيحًا (مثال: <code>1</code>):")
+                        elif self.awaiting_input == "FUTURE_MTG_MULT":
+                            try:
+                                clean_m = text.lower().replace("×", "").replace("x", "").strip()
+                                mult_val = float(clean_m)
+                                if 0.5 <= mult_val <= 10.0:
+                                    self.future_mtg_multiplier = mult_val
+                                    self._save_bot_state()
+                                    self.awaiting_input = None
+                                    f_lad = " ⬅️ ".join(f"${x}" for x in self.get_trade_ladder(source="FUTURE"))
+                                    await self.send_admin(
+                                        f"✅ تم ضبط <b>حجم التدبيل للإشارات المستقبلية</b> إلى <b>×{mult_val:g}</b>.\n"
+                                        f"🔁 السلم: <code>{f_lad}</code>",
+                                        self.build_main_keyboard()
+                                    )
+                            except ValueError:
+                                await self.send_admin("⚠️ أرسل رقمًا صحيحًا (مثال: <code>1</code> أو <code>2</code>):")
+                        elif self.awaiting_input == "FUTURE_DELAY":
+                            try:
+                                dl_v = float(text)
+                                if 0.0 <= dl_v <= 2.0:
+                                    self.future_entry_delay = dl_v
+                                    self._save_bot_state()
+                                    self.awaiting_input = None
+                                    await self.send_admin(f"✅ تم ضبط تأخير الدخول للإشارات المستقبلية إلى <b>+{dl_v:g}ث</b>.", self.build_main_keyboard())
+                            except ValueError:
+                                pass
+
+                        # السماح باللصق أو التوجيه المباشر لقوائم الإشارات المستقبلية عندما يكون الوضع النشط FUTURE
+                        if self.bot_engine_mode == "FUTURE" and self.awaiting_input is None and re.search(r'\d{1,2}:\d{2}\s+(?:\d{1,2}M|M\d{1,2})', text, re.IGNORECASE):
+                            await self.ingest_future_signals_text(text)
+                            continue
+
                         elif self.awaiting_input == "PULSE_RSI14":
                             try:
                                 parts = text.replace("-", " ").replace("/", " ").split()
@@ -3556,7 +3927,8 @@ class AboodControlBot:
         is_draw_retry: bool = False,
         is_cont_entry: bool = False,
         cycle_base: float | None = None,
-        trade_source: str = "CHESS"
+        trade_source: str = "CHESS",
+        duration_sec: int = TRADE_DURATION
     ):
         if not self.ws or not self.authenticated or not self.is_running:
             return
@@ -3597,9 +3969,9 @@ class AboodControlBot:
         entry_price = self.latest_prices.get(asset)
         now_srv = self.get_server_now()
         if trade_minute > 0:
-            close_ts = float(trade_minute + 60) + SERVER_CLOCK_OFFSET
+            close_ts = float(trade_minute + duration_sec) + SERVER_CLOCK_OFFSET
         else:
-            close_ts = now_srv + TRADE_DURATION + MARTINGALE_OFFSET
+            close_ts = now_srv + duration_sec + MARTINGALE_OFFSET
 
         sig_sym = self.format_signal_symbol(asset)
         dir_text = "🟢 CALL UP 📈" if direction == "call" else "🔴 PUT DOWN 📉"
@@ -3617,7 +3989,7 @@ class AboodControlBot:
                 f"╰━━━━━━━━━━━━━━━╯"
             )
             signal_uid = self.enqueue_new_signal(cont_msg)
-        elif p_idx == 0 and not is_draw_retry and trade_source != "PULSE":
+        elif p_idx == 0 and not is_draw_retry and trade_source not in ("PULSE", "FUTURE"):
             confirm_msg = (
                 f"🚀 <b>تم تأكيد الدخول في الصفقة ✅</b>\n"
                 f"🏛 <code>{sig_sym}</code> | {dir_text}"
@@ -3639,6 +4011,7 @@ class AboodControlBot:
             "signal_uid": signal_uid,
             "is_cont": is_cont_entry,
             "source": trade_source,
+            "duration_sec": duration_sec,
         }
         self.active_trades.append(trade_obj)
         self.refresh_mode_state()
@@ -3647,6 +4020,8 @@ class AboodControlBot:
             self.sig_total_turnover += amount
         elif trade_source == "PULSE":
             self.pulse_total_turnover += amount
+        elif trade_source == "FUTURE":
+            self.future_total_turnover += amount
         else:
             self.total_turnover += amount
         self.current_cycle_spent += amount
@@ -3659,7 +4034,7 @@ class AboodControlBot:
             "isDemo": is_demo_flag,
             "requestId": req_id,
             "optionType": 100,
-            "time": TRADE_DURATION
+            "time": int(duration_sec)
         }
 
         await self.ws.send(f'42["openOrder",{json.dumps(order_payload)}]')
@@ -3700,7 +4075,7 @@ class AboodControlBot:
 
     async def precision_entry_watcher(self):
         while True:
-            if not self.is_running or (not self.locked_candidates and not self.active_trades and not self.sig_pending_queue and not self.pulse_pending_signal):
+            if not self.is_running or (not self.locked_candidates and not self.active_trades and not self.sig_pending_queue and not self.pulse_pending_signal and not self.future_pending_queue):
                 await asyncio.sleep(0.02)
                 continue
 
@@ -3722,6 +4097,9 @@ class AboodControlBot:
                 deadlines.append(earliest_sig - now_utc)
             if self.pulse_pending_signal:
                 deadlines.append((self.pulse_pending_signal.get("target_entry_epoch", self.pulse_pending_signal["target_entry_srv"]) + self.pulse_entry_extra_delay) - now_utc)
+            if self.future_pending_queue:
+                earliest_fut = min(f["entry_epoch_utc"] + self.future_entry_delay for f in self.future_pending_queue)
+                deadlines.append(earliest_fut - now_utc)
 
             min_remaining = min(deadlines)
             if min_remaining > 1.5:
@@ -3753,6 +4131,7 @@ class AboodControlBot:
                     trade_cycle_base = trade["cycle_base"]
                     is_cont = trade["is_cont"]
                     t_source = trade.get("source", "CHESS")
+                    t_dur = int(trade.get("duration_sec", TRADE_DURATION))
 
                     result = self.evaluate_trade_result(trade)
                     attempt_num = g_idx + 1
@@ -3823,12 +4202,13 @@ class AboodControlBot:
                             direction,
                             g_idx=g_idx,
                             p_idx=p_idx,
-                            trade_minute=next_minute,
+                            trade_minute=(int(server_now // 60) * 60),
                             signal_uid=sig_uid,
                             is_draw_retry=True,
                             is_cont_entry=is_cont,
                             cycle_base=trade_cycle_base,
-                            trade_source=t_source
+                            trade_source=t_source,
+                            duration_sec=t_dur
                         )
                         continue
 
@@ -3836,19 +4216,21 @@ class AboodControlBot:
                     if self.check_and_enforce_limits():
                         break
 
-                    # معالجة خسارة وتدبيل صفقات قناة الإشارات الخارجية (SIGNALS) أو القنص السريع (PULSE)
-                    if t_source in ("SIGNALS", "PULSE"):
+                    # معالجة خسارة وتدبيل صفقات قناة الإشارات (SIGNALS) أو القنص السريع (PULSE) أو الإشارات المستقبلية (FUTURE)
+                    if t_source in ("SIGNALS", "PULSE", "FUTURE"):
                         next_g_idx = g_idx + 1
                         if next_g_idx < len(ladder) and self.is_running:
+                            mtg_start_min = (int(server_now // 60) * 60) if t_dur > 60 else next_minute
                             await self.open_trade(
                                 asset,
                                 direction,
                                 g_idx=next_g_idx,
                                 p_idx=next_g_idx,
-                                trade_minute=next_minute,
+                                trade_minute=mtg_start_min,
                                 signal_uid=sig_uid,
                                 cycle_base=trade_cycle_base,
-                                trade_source=t_source
+                                trade_source=t_source,
+                                duration_sec=t_dur
                             )
                         else:
                             self.record_trade_outcome(sig_sym, is_win=False, attempt_num=attempt_num, trade_source=t_source)
@@ -3864,7 +4246,7 @@ class AboodControlBot:
                                 self.boost_wins_done = 0
                                 if self.peak_balance is None and self.account_balance is not None:
                                     self.peak_balance = float(self.account_balance)
-                                orig_b = self.pulse_base_amount if t_source == "PULSE" else self.sig_base_amount
+                                orig_b = self.pulse_base_amount if t_source == "PULSE" else (self.future_base_amount if t_source == "FUTURE" else self.sig_base_amount)
                                 self.effective_base_amount = orig_b + self.boost_increment
                                 self._notify_boost_activated()
                             self.current_cycle_spent = 0.0
@@ -4009,6 +4391,48 @@ class AboodControlBot:
                                 ps["signal_uid"],
                                 f"⚪ <b>تم إلغاء الإشارة (انقلاب الشمعة قبل الإغلاق)</b>\n🏛 <code>{self.format_signal_symbol(ps['asset'])}</code>"
                             )
+
+            # ========================================================
+            # 2.8) تنفيذ الإشارات المستقبلية (FUTURE) في وقتها الدقيق (يدعم عدة صفقات في نفس اللحظة)
+            # ========================================================
+            if self.future_pending_queue and self.is_running and self.bot_engine_mode == "FUTURE":
+                due_futures = [f for f in self.future_pending_queue if now_utc >= (f["entry_epoch_utc"] + self.future_entry_delay)]
+                for f_item in due_futures:
+                    if f_item in self.future_pending_queue:
+                        self.future_pending_queue.remove(f_item)
+                    if not self.is_running or self.check_and_enforce_limits():
+                        break
+                    if (now_utc - f_item["entry_epoch_utc"]) > 8.0:
+                        log("FUTURE_LATE", f"تجاهل إشارة مستقبلية متأخرة: {f_item['asset']} ({f_item['entry_time_utc3_str']})")
+                        continue
+
+                    asset = self.resolve_signal_asset(f_item["base_code"], f_item["is_otc"])
+                    sig_sym_clean = self.format_signal_symbol(asset)
+                    dir_line = "┃ 🔴 <b>PUT DOWN 📉</b>" if f_item["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
+                    fut_card = (
+                        f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
+                        f"┃ 🗓️ <b>إشارة مستقبلية ({f_item['duration_label']})</b>\n"
+                        f"┃ 🏛 <code>{sig_sym_clean}</code>\n"
+                        f"┃ ⏰ Entry  <code>{f_item['entry_time_utc3_str']}</code> [UTC+3]\n"
+                        f"┃ ⏱ Expiry  M{f_item['duration_sec'] // 60}\n"
+                        f"{dir_line}\n"
+                        f"╰━━━━━━━━━━━━━━━╯"
+                    )
+                    posted_uid = self.enqueue_new_signal(fut_card)
+                    exact_candle_start = (int(f_item["entry_epoch_utc"] // 60) * 60) + int(round(self.server_hour_shift))
+                    log("FUTURE_EXEC", f"🗓️ تنفيذ إشارة مستقبلية {sig_sym_clean} ({f_item['duration_label']}) الساعة {f_item['entry_time_utc3_str']}")
+                    await self.open_trade(
+                        asset,
+                        f_item["direction"],
+                        g_idx=0,
+                        p_idx=0,
+                        trade_minute=exact_candle_start,
+                        signal_uid=posted_uid,
+                        cycle_base=self.get_current_entry_base(source="FUTURE"),
+                        trade_source="FUTURE",
+                        duration_sec=f_item["duration_sec"]
+                    )
+                self.refresh_mode_state()
 
             # ========================================================
             # 3) فحص الأزواج المجهّزة في قائمة الانتظار (وضع الشطرنج)
@@ -4442,6 +4866,27 @@ class AboodControlBot:
         while True:
             if not self.is_running:
                 await asyncio.sleep(1)
+                continue
+
+            # في وضع الإشارات المستقبلية (FUTURE): الاشتراك المسبق في العملات القادمة خلال 3 دقائق والنشطة
+            if self.bot_engine_mode == "FUTURE":
+                now_ep = time.time()
+                upcoming_assets = [
+                    f["po_symbol"] for f in self.future_pending_queue
+                    if -5 <= (f["entry_epoch_utc"] - now_ep) <= 180
+                ]
+                target_pairs = list(dict.fromkeys(upcoming_assets + [t["asset"] for t in self.active_trades]))
+                if target_pairs:
+                    pair = target_pairs[focus_idx % len(target_pairs)]
+                    focus_idx += 1
+                    await self.ensure_subscribed(pair)
+                    try:
+                        await ws.send(f'42["changeSymbol",{{"asset":"{pair}","period":60}}]')
+                    except Exception:
+                        break
+                    await asyncio.sleep(0.8)
+                else:
+                    await asyncio.sleep(1.5)
                 continue
 
             # في وضع قناة الإشارات (SIGNALS): نكتفي بالاشتراك في العملات المجدولة والنشطة
