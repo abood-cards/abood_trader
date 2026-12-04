@@ -3805,18 +3805,34 @@ class AboodControlBot:
                     self.pulse_pending_signal = None
                     self.refresh_mode_state()
                     if not self.check_and_enforce_limits() and not self.active_trades:
+                        # التحقق النهائي عند إغلاق الشمعة: يجب أن تكون الشمعة المغلقة ما زالت في نفس اتجاه التشبع
                         exact_min = int(ps["target_entry_srv"])
-                        log("PULSE_EXEC", f"⚡ تنفيذ صفقة القنص السريع {ps['asset']} في بداية الشمعة ({ps['entry_time_utc3_str']})")
-                        await self.open_trade(
-                            ps["asset"],
-                            ps["direction"],
-                            g_idx=0,
-                            p_idx=0,
-                            trade_minute=exact_min,
-                            signal_uid=ps["signal_uid"],
-                            cycle_base=self.get_current_entry_base(source="PULSE"),
-                            trade_source="PULSE"
-                        )
+                        prev_m = exact_min - 60
+                        closed_c = self.candles.get(ps["asset"], {}).get(prev_m)
+                        still_valid = True
+                        if closed_c:
+                            c_col = candle_color(float(closed_c["open"]), float(closed_c["close"]))
+                            if (ps["direction"] == "put" and c_col != "GREEN") or (ps["direction"] == "call" and c_col != "RED"):
+                                still_valid = False
+
+                        if still_valid:
+                            log("PULSE_EXEC", f"⚡ تنفيذ صفقة القنص السريع {ps['asset']} في بداية الشمعة ({ps['entry_time_utc3_str']})")
+                            await self.open_trade(
+                                ps["asset"],
+                                ps["direction"],
+                                g_idx=0,
+                                p_idx=0,
+                                trade_minute=exact_min,
+                                signal_uid=ps["signal_uid"],
+                                cycle_base=self.get_current_entry_base(source="PULSE"),
+                                trade_source="PULSE"
+                            )
+                        else:
+                            log("PULSE_CANCEL", f"⚪ إلغاء قنص {ps['asset']} لانقلاب لون الشمعة في اللحظة الأخيرة")
+                            self.enqueue_signal_reply(
+                                ps["signal_uid"],
+                                f"⚪ <b>تم إلغاء الإشارة (انقلاب الشمعة قبل الإغلاق)</b>\n🏛 <code>{self.format_signal_symbol(ps['asset'])}</code>"
+                            )
 
             # ========================================================
             # 3) فحص الأزواج المجهّزة في قائمة الانتظار (وضع الشطرنج)
@@ -4436,58 +4452,86 @@ class AboodControlBot:
     # ==========================================
     def evaluate_pulse_setup(self, asset: str) -> tuple[str | None, str]:
         """
-        يقيّم الزوج على فريم الدقيقة (M1) بنظام ارتداد التشبع والرفض السعري:
-        - يتطلب توفر شموع كافية وسيولة/عائد مقبول.
-        - يبحث عن شمعة سابقة قوية معاكسة للاتجاه (خضراء للبيع PUT أو حمراء للشراء CALL)
-          مع تأكيد تشبع RSI أو اقتراب من البولينجر باند وتجنب الشموع المسطحة/الضعيفة.
+        تحليل فني دقيق ومكثف للقنص السريع (M1 High-Accuracy Sniper):
+        - يقيّم الشمعة الجارية في ثوانيها الأخيرة (curr_c) مع الشمعة السابقة (prev_c).
+        - يشترط تشبعًا حقيقيًا في RSI (≥ 67 للبيع أو ≤ 33 للشراء) + RSI السريع (7).
+        - يشترط ملامسة أو اختراق 78% من نطاق البولينجر باند (20, 2).
+        - يؤكد الانعكاس عبر ستوكاستيك (5,3,3) + فلتر السيولة ATR + استبعاد شموع الدوجي والاندفاع المعاكس.
         """
         pair_candles = self.candles.get(asset, {})
         sorted_mins = sorted(pair_candles.keys())
-        if len(sorted_mins) < 16:
+        if len(sorted_mins) < 22:
             return None, ""
 
-        ordered = [pair_candles[m] for m in sorted_mins[-30:]]
+        ordered = [pair_candles[m] for m in sorted_mins[-35:]]
         closes = [float(c["close"]) for c in ordered]
+        curr_c = ordered[-1]
         prev_c = ordered[-2]
 
-        prev_col = candle_color(float(prev_c["open"]), float(prev_c["close"]))
-        prev_body = abs(float(prev_c["close"]) - float(prev_c["open"]))
-        prev_high = float(prev_c.get("high", max(prev_c["open"], prev_c["close"])))
-        prev_low = float(prev_c.get("low", min(prev_c["open"], prev_c["close"])))
-        prev_range = max(prev_high - prev_low, prev_body)
+        o_p = float(curr_c["open"])
+        c_p = float(curr_c["close"])
+        h_p = float(curr_c.get("high", max(o_p, c_p)))
+        l_p = float(curr_c.get("low", min(o_p, c_p)))
+        body = abs(c_p - o_p)
+        c_range = max(h_p - l_p, body)
 
-        if prev_body <= 0 or prev_range <= 0:
+        if body <= 0 or c_range <= 0:
             return None, ""
-        if (prev_body / prev_range) < 0.25:
+        # استبعاد الدوجي الضعيف (يجب أن يكون جسم الشمعة واضحًا ≥ 32%)
+        if (body / c_range) < 0.32:
             return None, ""
 
-        rsi_val = calc_rsi(closes, period=14)
+        # فلتر السيولة ATR لاستبعاد السوق الراكد أو الانفجارات السعرية العشوائية
+        atr_val = calc_atr(ordered, period=14)
+        if atr_val is not None and atr_val > 0:
+            if c_range < (0.35 * atr_val) or c_range > (3.2 * atr_val):
+                return None, ""
+
+        rsi_14 = calc_rsi(closes, period=14)
+        rsi_7 = calc_rsi(closes, period=7)
         bb_val = calc_bollinger(closes, period=20, mult=2.0)
-        c_price = closes[-1]
+        stoch_val = calc_stochastic(ordered, k_period=5, smooth=3)
 
-        if prev_col == "GREEN":
-            rsi_ok = (rsi_val is None) or (rsi_val >= 58.0)
-            bb_ok = True
-            if bb_val is not None:
-                lower, mid, upper = bb_val
-                half = upper - mid
-                if half > 0:
-                    bb_ok = ((c_price - mid) / half) >= 0.45
-            if rsi_ok and bb_ok:
-                tag = f"RSI:{rsi_val:.0f}" if rsi_val is not None else "BB"
-                return "put", tag
+        if rsi_14 is None or bb_val is None:
+            return None, ""
 
-        if prev_col == "RED":
-            rsi_ok = (rsi_val is None) or (rsi_val <= 42.0)
-            bb_ok = True
-            if bb_val is not None:
-                lower, mid, upper = bb_val
-                half = upper - mid
-                if half > 0:
-                    bb_ok = ((mid - c_price) / half) >= 0.45
-            if rsi_ok and bb_ok:
-                tag = f"RSI:{rsi_val:.0f}" if rsi_val is not None else "BB"
-                return "call", tag
+        lower, mid, upper = bb_val
+        half_band = upper - mid
+        if half_band <= 0:
+            return None, ""
+
+        curr_col = candle_color(o_p, c_p)
+        prev_col = candle_color(float(prev_c["open"]), float(prev_c["close"]))
+
+        # 1) فرصة بيع عالية الدقة (PUT)
+        if curr_col == "GREEN":
+            bb_pos = (c_p - mid) / half_band
+            upper_wick = h_p - max(o_p, c_p)
+            c3_col = candle_color(float(ordered[-3]["open"]), float(ordered[-3]["close"]))
+            c4_col = candle_color(float(ordered[-4]["open"]), float(ordered[-4]["close"]))
+            if prev_col == "GREEN" and c3_col == "GREEN" and c4_col == "GREEN" and upper_wick < (0.15 * body):
+                return None, ""
+
+            rsi7_ok = (rsi_7 is None) or (rsi_7 >= 72.0)
+            stoch_ok = (stoch_val is None) or (stoch_val >= 76.0)
+            if rsi_14 >= 67.0 and rsi7_ok and bb_pos >= 0.78 and stoch_ok:
+                st_txt = f"ST:{stoch_val:.0f}" if stoch_val is not None else "BB"
+                return "put", f"RSI:{rsi_14:.0f}•{st_txt}"
+
+        # 2) فرصة شراء عالية الدقة (CALL)
+        if curr_col == "RED":
+            bb_pos = (mid - c_p) / half_band
+            lower_wick = min(o_p, c_p) - l_p
+            c3_col = candle_color(float(ordered[-3]["open"]), float(ordered[-3]["close"]))
+            c4_col = candle_color(float(ordered[-4]["open"]), float(ordered[-4]["close"]))
+            if prev_col == "RED" and c3_col == "RED" and c4_col == "RED" and lower_wick < (0.15 * body):
+                return None, ""
+
+            rsi7_ok = (rsi_7 is None) or (rsi_7 <= 28.0)
+            stoch_ok = (stoch_val is None) or (stoch_val <= 24.0)
+            if rsi_14 <= 33.0 and rsi7_ok and bb_pos >= 0.78 and stoch_ok:
+                st_txt = f"ST:{stoch_val:.0f}" if stoch_val is not None else "BB"
+                return "call", f"RSI:{rsi_14:.0f}•{st_txt}"
 
         return None, ""
 
@@ -4514,8 +4558,8 @@ class AboodControlBot:
             server_now = self.get_server_now()
             sec_in_minute = server_now % 60.0
 
-            # البحث في النصف الثاني من الدقيقة (من الثانية 25 إلى 58.5) لضمان قراءة ناضجة للشمعة والدخول مع بداية الدقيقة القادمة
-            if sec_in_minute < 25.0 or sec_in_minute > 58.5:
+            # الرصد في آخر 14 ثانية من الدقيقة (من الثانية 46 إلى 58.8) لقراءة إغلاق الشمعة بدقة عالية قبل فتح الشمعة الجديدة
+            if sec_in_minute < 46.0 or sec_in_minute > 58.8:
                 continue
 
             all_pairs = list(dict.fromkeys(
