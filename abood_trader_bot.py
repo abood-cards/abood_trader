@@ -344,6 +344,18 @@ class AboodControlBot:
         self.pulse_last_scan_ts = 0.0
         self.pulse_pending_signal = None  # الصفقة المجهزة للدخول عند بداية الشمعة القادمة تماماً
 
+        # إعدادات المؤشرات والقوة والتأخير المخصص لوضع القنص السريع (PULSE)
+        self.pulse_strength_level = "HIGH"  # "MEDIUM" | "HIGH" | "ULTRA"
+        self.pulse_rsi_14_ob = 67.5
+        self.pulse_rsi_14_os = 32.5
+        self.pulse_rsi_7_ob = 72.5
+        self.pulse_rsi_7_os = 27.5
+        self.pulse_bb_zone = 0.80
+        self.pulse_stoch_ob = 77.0
+        self.pulse_stoch_os = 23.0
+        self.pulse_min_body_ratio = 0.33
+        self.pulse_entry_extra_delay = 0.35
+
         # الإعدادات الأساسية المشتركة (الحسابات + الحدود الدقيقة + التعزيز الذكي)
         self.is_running = False
         self.base_amount = 10.0
@@ -504,6 +516,16 @@ class AboodControlBot:
                 self.pulse_base_amount = float(st.get("pulse_base_amount", 10.0))
                 self.pulse_mtg_steps = int(st.get("pulse_mtg_steps", 1))
                 self.pulse_mtg_multiplier = float(st.get("pulse_mtg_multiplier", 2.0))
+                self.pulse_strength_level = str(st.get("pulse_strength_level", "HIGH")).upper()
+                self.pulse_rsi_14_ob = float(st.get("pulse_rsi_14_ob", 67.5))
+                self.pulse_rsi_14_os = float(st.get("pulse_rsi_14_os", 32.5))
+                self.pulse_rsi_7_ob = float(st.get("pulse_rsi_7_ob", 72.5))
+                self.pulse_rsi_7_os = float(st.get("pulse_rsi_7_os", 27.5))
+                self.pulse_bb_zone = float(st.get("pulse_bb_zone", 0.80))
+                self.pulse_stoch_ob = float(st.get("pulse_stoch_ob", 77.0))
+                self.pulse_stoch_os = float(st.get("pulse_stoch_os", 23.0))
+                self.pulse_min_body_ratio = float(st.get("pulse_min_body_ratio", 0.33))
+                self.pulse_entry_extra_delay = float(st.get("pulse_entry_extra_delay", 0.35))
 
                 saved_engine = str(st.get("bot_engine_mode", "CHESS")).upper()
                 self.bot_engine_mode = saved_engine if saved_engine in ("CHESS", "SIGNALS", "PULSE") else "CHESS"
@@ -536,6 +558,16 @@ class AboodControlBot:
                     "pulse_base_amount": self.pulse_base_amount,
                     "pulse_mtg_steps": self.pulse_mtg_steps,
                     "pulse_mtg_multiplier": self.pulse_mtg_multiplier,
+                    "pulse_strength_level": self.pulse_strength_level,
+                    "pulse_rsi_14_ob": self.pulse_rsi_14_ob,
+                    "pulse_rsi_14_os": self.pulse_rsi_14_os,
+                    "pulse_rsi_7_ob": self.pulse_rsi_7_ob,
+                    "pulse_rsi_7_os": self.pulse_rsi_7_os,
+                    "pulse_bb_zone": self.pulse_bb_zone,
+                    "pulse_stoch_ob": self.pulse_stoch_ob,
+                    "pulse_stoch_os": self.pulse_stoch_os,
+                    "pulse_min_body_ratio": self.pulse_min_body_ratio,
+                    "pulse_entry_extra_delay": self.pulse_entry_extra_delay,
                     "sig_stats_date": self.sig_stats_date,
                     "sig_daily_records": self.sig_daily_records,
                     "sig_total_turnover": self.sig_total_turnover,
@@ -1375,7 +1407,11 @@ class AboodControlBot:
                     ],
                     [
                         {"text": f"✖️ حجم التدبيل ({pmult_lbl})", "callback_data": "set_pulse_mult"},
-                        boost_btn
+                        {"text": "🎛 المؤشرات والقوة", "callback_data": "menu_pulse_settings"}
+                    ],
+                    [
+                        boost_btn,
+                        {"text": f"⏱ التأخير (+{self.pulse_entry_extra_delay:g}ث)", "callback_data": "set_pulse_delay"}
                     ],
                     [{"text": "⚙️ ضبط التعزيز", "callback_data": "menu_boost"}],
                     [
@@ -1465,6 +1501,44 @@ class AboodControlBot:
                 ]
             ]
         }
+
+    def build_pulse_settings_keyboard(self) -> dict:
+        str_map = {"MEDIUM": "متوسط", "HIGH": "قوي (موصى به)", "ULTRA": "فائق الصرامة"}
+        cur_s = str_map.get(self.pulse_strength_level, self.pulse_strength_level)
+        return {
+            "inline_keyboard": [
+                [{"text": f"💪 مستوى القوة الحالي: {cur_s} (اضغط للتبديل) 🔄", "callback_data": "pulse_cycle_strength"}],
+                [
+                    {"text": f"📉 RSI14 ({self.pulse_rsi_14_os:g}/{self.pulse_rsi_14_ob:g})", "callback_data": "set_pulse_rsi14"},
+                    {"text": f"⚡ RSI7 ({self.pulse_rsi_7_os:g}/{self.pulse_rsi_7_ob:g})", "callback_data": "set_pulse_rsi7"}
+                ],
+                [
+                    {"text": f"📈 بولينجر ({int(self.pulse_bb_zone * 100)}%)", "callback_data": "set_pulse_bb"},
+                    {"text": f"🎛 ستوكاستيك ({self.pulse_stoch_os:g}/{self.pulse_stoch_ob:g})", "callback_data": "set_pulse_stoch"}
+                ],
+                [
+                    {"text": f"🕯️ جسم الشمعة (≥{int(self.pulse_min_body_ratio * 100)}%)", "callback_data": "set_pulse_body"},
+                    {"text": f"⏱ تأخير الدخول (+{self.pulse_entry_extra_delay:g}ث)", "callback_data": "set_pulse_delay"}
+                ],
+                [{"text": "🔙 رجوع للوحة القنص السريع", "callback_data": "cmd_status"}]
+            ]
+        }
+
+    def format_pulse_settings_text(self) -> str:
+        str_names = {"MEDIUM": "⚖️ متوسط", "HIGH": "💪 قوي (المضبوط حاليًا)", "ULTRA": "🔥 فائق الصرامة"}
+        s_txt = str_names.get(self.pulse_strength_level, self.pulse_strength_level)
+        return (
+            f"🎛 <b>إعدادات المؤشرات والقوة — القنص السريع (Pulse)</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"💪 <b>مستوى القوة:</b> <b>{s_txt}</b>\n"
+            f"📉 <b>مؤشر RSI (14):</b> بيع ≥ <code>{self.pulse_rsi_14_ob:g}</code> | شراء ≤ <code>{self.pulse_rsi_14_os:g}</code>\n"
+            f"⚡ <b>مؤشر RSI السريع (7):</b> بيع ≥ <code>{self.pulse_rsi_7_ob:g}</code> | شراء ≤ <code>{self.pulse_rsi_7_os:g}</code>\n"
+            f"📈 <b>نطاق البولينجر (20, 2):</b> <code>{int(self.pulse_bb_zone * 100)}%</code> من النطاق\n"
+            f"🎛 <b>ستوكاستيك (5,3,3):</b> بيع ≥ <code>{self.pulse_stoch_ob:g}</code> | شراء ≤ <code>{self.pulse_stoch_os:g}</code>\n"
+            f"🕯️ <b>الحد الأدنى لجسم الشمعة:</b> <code>{int(self.pulse_min_body_ratio * 100)}%</code> من المدى الكلي\n"
+            f"🌊 <b>فلتر السيولة ATR (14):</b> <code>0.35x – 3.2x</code> (مفعّل تلقائيًا)\n"
+            f"⏱ <b>إزاحة تأخير الدخول:</b> <code>+{self.pulse_entry_extra_delay:g} ثانية</code> بعد بداية الدقيقة"
+        )
 
     def build_limits_keyboard(self) -> dict:
         en_btn = (
@@ -2173,6 +2247,51 @@ class AboodControlBot:
                             )
                             continue
 
+                        elif data == "menu_pulse_settings":
+                            await self.tg_api("editMessageText", {
+                                "chat_id": ADMIN_CHAT_ID,
+                                "message_id": msg_id,
+                                "text": self.format_pulse_settings_text(),
+                                "parse_mode": "HTML",
+                                "reply_markup": self.build_pulse_settings_keyboard()
+                            })
+                            continue
+                        elif data == "pulse_cycle_strength":
+                            levels = ["MEDIUM", "HIGH", "ULTRA"]
+                            nxt_lvl = levels[(levels.index(self.pulse_strength_level) + 1) % len(levels)] if self.pulse_strength_level in levels else "HIGH"
+                            self.apply_pulse_strength_preset(nxt_lvl)
+                            await self.tg_api("editMessageText", {
+                                "chat_id": ADMIN_CHAT_ID,
+                                "message_id": msg_id,
+                                "text": self.format_pulse_settings_text(),
+                                "parse_mode": "HTML",
+                                "reply_markup": self.build_pulse_settings_keyboard()
+                            })
+                            continue
+                        elif data == "set_pulse_rsi14":
+                            self.awaiting_input = "PULSE_RSI14"
+                            await self.send_admin("📉 أرسل مستويات RSI14 للشراء والبيع (مثال: <code>32.5 67.5</code>):")
+                            continue
+                        elif data == "set_pulse_rsi7":
+                            self.awaiting_input = "PULSE_RSI7"
+                            await self.send_admin("⚡ أرسل مستويات RSI7 للشراء والبيع (مثال: <code>27.5 72.5</code>):")
+                            continue
+                        elif data == "set_pulse_bb":
+                            self.awaiting_input = "PULSE_BB"
+                            await self.send_admin("📈 أرسل نسبة البولينجر من 50 إلى 98 (مثال: <code>80</code>):")
+                            continue
+                        elif data == "set_pulse_stoch":
+                            self.awaiting_input = "PULSE_STOCH"
+                            await self.send_admin("🎛 أرسل مستويات ستوكاستيك للشراء والبيع (مثال: <code>23 77</code>):")
+                            continue
+                        elif data == "set_pulse_body":
+                            self.awaiting_input = "PULSE_BODY"
+                            await self.send_admin("🕯️ أرسل نسبة جسم الشمعة الدنيا من 15 إلى 60 (مثال: <code>33</code>):")
+                            continue
+                        elif data == "set_pulse_delay":
+                            self.awaiting_input = "PULSE_DELAY"
+                            await self.send_admin("⏱ أرسل تأخير الدخول الإضافي بالثواني (مثال: <code>0.35</code> أو <code>0.45</code>):")
+                            continue
                         elif data == "set_pulse_amount":
                             self.awaiting_input = "PULSE_BASE_AMOUNT"
                             await self.send_admin("💵 أرسل الآن <b>المبلغ الأساسي لوضع القنص السريع</b> (مثال: <code>10</code>):")
@@ -2715,6 +2834,63 @@ class AboodControlBot:
                             continue
 
                         # معالجة مدخلات إعدادات قناة الإشارات
+                        elif self.awaiting_input == "PULSE_RSI14":
+                            try:
+                                parts = text.replace("-", " ").replace("/", " ").split()
+                                self.pulse_rsi_14_os, self.pulse_rsi_14_ob = float(parts[0]), float(parts[1])
+                                self._save_bot_state()
+                                self.awaiting_input = None
+                                await self.send_admin("✅ تم تحديث RSI14.", self.build_pulse_settings_keyboard())
+                            except Exception:
+                                await self.send_admin("⚠️ أرسل رقمين مثل: <code>32.5 67.5</code>")
+                        elif self.awaiting_input == "PULSE_RSI7":
+                            try:
+                                parts = text.replace("-", " ").replace("/", " ").split()
+                                self.pulse_rsi_7_os, self.pulse_rsi_7_ob = float(parts[0]), float(parts[1])
+                                self._save_bot_state()
+                                self.awaiting_input = None
+                                await self.send_admin("✅ تم تحديث RSI7.", self.build_pulse_settings_keyboard())
+                            except Exception:
+                                await self.send_admin("⚠️ أرسل رقمين مثل: <code>27.5 72.5</code>")
+                        elif self.awaiting_input == "PULSE_BB":
+                            try:
+                                b_v = float(text.replace("%", ""))
+                                if 50 <= b_v <= 98:
+                                    self.pulse_bb_zone = b_v / 100.0
+                                    self._save_bot_state()
+                                    self.awaiting_input = None
+                                    await self.send_admin(f"✅ تم تحديث البولينجر إلى <b>{int(b_v)}%</b>.", self.build_pulse_settings_keyboard())
+                            except ValueError:
+                                pass
+                        elif self.awaiting_input == "PULSE_STOCH":
+                            try:
+                                parts = text.replace("-", " ").replace("/", " ").split()
+                                self.pulse_stoch_os, self.pulse_stoch_ob = float(parts[0]), float(parts[1])
+                                self._save_bot_state()
+                                self.awaiting_input = None
+                                await self.send_admin("✅ تم تحديث ستوكاستيك.", self.build_pulse_settings_keyboard())
+                            except Exception:
+                                await self.send_admin("⚠️ أرسل رقمين مثل: <code>23 77</code>")
+                        elif self.awaiting_input == "PULSE_BODY":
+                            try:
+                                bd_v = float(text.replace("%", ""))
+                                if 15 <= bd_v <= 60:
+                                    self.pulse_min_body_ratio = bd_v / 100.0
+                                    self._save_bot_state()
+                                    self.awaiting_input = None
+                                    await self.send_admin(f"✅ تم تحديث نسبة الجسم إلى <b>{int(bd_v)}%</b>.", self.build_pulse_settings_keyboard())
+                            except ValueError:
+                                pass
+                        elif self.awaiting_input == "PULSE_DELAY":
+                            try:
+                                dl_v = float(text)
+                                if 0.0 <= dl_v <= 2.0:
+                                    self.pulse_entry_extra_delay = dl_v
+                                    self._save_bot_state()
+                                    self.awaiting_input = None
+                                    await self.send_admin(f"✅ تم تحديث تأخير الدخول إلى <b>+{dl_v:g}ث</b>.", self.build_main_keyboard())
+                            except ValueError:
+                                pass
                         if self.awaiting_input == "PULSE_BASE_AMOUNT":
                             try:
                                 val = float(text.replace("$", ""))
@@ -3441,7 +3617,7 @@ class AboodControlBot:
                 f"╰━━━━━━━━━━━━━━━╯"
             )
             signal_uid = self.enqueue_new_signal(cont_msg)
-        elif p_idx == 0 and not is_draw_retry:
+        elif p_idx == 0 and not is_draw_retry and trade_source != "PULSE":
             confirm_msg = (
                 f"🚀 <b>تم تأكيد الدخول في الصفقة ✅</b>\n"
                 f"🏛 <code>{sig_sym}</code> | {dir_text}"
@@ -3545,7 +3721,7 @@ class AboodControlBot:
                 earliest_sig = min(s["entry_epoch_utc"] + SIGNAL_ENTRY_OFFSET for s in self.sig_pending_queue)
                 deadlines.append(earliest_sig - now_utc)
             if self.pulse_pending_signal:
-                deadlines.append((self.pulse_pending_signal.get("target_entry_epoch", self.pulse_pending_signal["target_entry_srv"]) + SIGNAL_ENTRY_OFFSET) - now_utc)
+                deadlines.append((self.pulse_pending_signal.get("target_entry_epoch", self.pulse_pending_signal["target_entry_srv"]) + self.pulse_entry_extra_delay) - now_utc)
 
             min_remaining = min(deadlines)
             if min_remaining > 1.5:
@@ -3800,7 +3976,7 @@ class AboodControlBot:
             # ========================================================
             if self.pulse_pending_signal and self.is_running and self.bot_engine_mode == "PULSE":
                 ps = self.pulse_pending_signal
-                trig_ep = ps.get("target_entry_epoch", ps["target_entry_srv"]) + SIGNAL_ENTRY_OFFSET
+                trig_ep = ps.get("target_entry_epoch", ps["target_entry_srv"]) + self.pulse_entry_extra_delay
                 if now_utc >= trig_ep:
                     self.pulse_pending_signal = None
                     self.refresh_mode_state()
@@ -4450,13 +4626,42 @@ class AboodControlBot:
     # ==========================================
     # محرك القنص السريع المدمج (PULSE ENGINE — M1 Quick Sniper)
     # ==========================================
+    def apply_pulse_strength_preset(self, level: str):
+        lvl = level.upper()
+        self.pulse_strength_level = lvl
+        if lvl == "MEDIUM":
+            self.pulse_rsi_14_ob = 64.0
+            self.pulse_rsi_14_os = 36.0
+            self.pulse_rsi_7_ob = 68.0
+            self.pulse_rsi_7_os = 32.0
+            self.pulse_bb_zone = 0.70
+            self.pulse_stoch_ob = 72.0
+            self.pulse_stoch_os = 28.0
+            self.pulse_min_body_ratio = 0.28
+        elif lvl == "ULTRA":
+            self.pulse_rsi_14_ob = 71.0
+            self.pulse_rsi_14_os = 29.0
+            self.pulse_rsi_7_ob = 76.0
+            self.pulse_rsi_7_os = 24.0
+            self.pulse_bb_zone = 0.85
+            self.pulse_stoch_ob = 80.0
+            self.pulse_stoch_os = 20.0
+            self.pulse_min_body_ratio = 0.36
+        else:
+            self.pulse_strength_level = "HIGH"
+            self.pulse_rsi_14_ob = 67.5
+            self.pulse_rsi_14_os = 32.5
+            self.pulse_rsi_7_ob = 72.5
+            self.pulse_rsi_7_os = 27.5
+            self.pulse_bb_zone = 0.80
+            self.pulse_stoch_ob = 77.0
+            self.pulse_stoch_os = 23.0
+            self.pulse_min_body_ratio = 0.33
+        self._save_bot_state()
+
     def evaluate_pulse_setup(self, asset: str) -> tuple[str | None, str]:
         """
-        تحليل فني دقيق ومكثف للقنص السريع (M1 High-Accuracy Sniper):
-        - يقيّم الشمعة الجارية في ثوانيها الأخيرة (curr_c) مع الشمعة السابقة (prev_c).
-        - يشترط تشبعًا حقيقيًا في RSI (≥ 67 للبيع أو ≤ 33 للشراء) + RSI السريع (7).
-        - يشترط ملامسة أو اختراق 78% من نطاق البولينجر باند (20, 2).
-        - يؤكد الانعكاس عبر ستوكاستيك (5,3,3) + فلتر السيولة ATR + استبعاد شموع الدوجي والاندفاع المعاكس.
+        تحليل فني دقيق ومكثف للقنص السريع (M1 High-Accuracy Sniper) يعتمد على إعدادات المؤشرات والقوة المضبوطة.
         """
         pair_candles = self.candles.get(asset, {})
         sorted_mins = sorted(pair_candles.keys())
@@ -4477,11 +4682,9 @@ class AboodControlBot:
 
         if body <= 0 or c_range <= 0:
             return None, ""
-        # استبعاد الدوجي الضعيف (يجب أن يكون جسم الشمعة واضحًا ≥ 32%)
-        if (body / c_range) < 0.32:
+        if (body / c_range) < self.pulse_min_body_ratio:
             return None, ""
 
-        # فلتر السيولة ATR لاستبعاد السوق الراكد أو الانفجارات السعرية العشوائية
         atr_val = calc_atr(ordered, period=14)
         if atr_val is not None and atr_val > 0:
             if c_range < (0.35 * atr_val) or c_range > (3.2 * atr_val):
@@ -4512,9 +4715,9 @@ class AboodControlBot:
             if prev_col == "GREEN" and c3_col == "GREEN" and c4_col == "GREEN" and upper_wick < (0.15 * body):
                 return None, ""
 
-            rsi7_ok = (rsi_7 is None) or (rsi_7 >= 72.0)
-            stoch_ok = (stoch_val is None) or (stoch_val >= 76.0)
-            if rsi_14 >= 67.0 and rsi7_ok and bb_pos >= 0.78 and stoch_ok:
+            rsi7_ok = (rsi_7 is None) or (rsi_7 >= self.pulse_rsi_7_ob)
+            stoch_ok = (stoch_val is None) or (stoch_val >= self.pulse_stoch_ob)
+            if rsi_14 >= self.pulse_rsi_14_ob and rsi7_ok and bb_pos >= self.pulse_bb_zone and stoch_ok:
                 st_txt = f"ST:{stoch_val:.0f}" if stoch_val is not None else "BB"
                 return "put", f"RSI:{rsi_14:.0f}•{st_txt}"
 
@@ -4527,9 +4730,9 @@ class AboodControlBot:
             if prev_col == "RED" and c3_col == "RED" and c4_col == "RED" and lower_wick < (0.15 * body):
                 return None, ""
 
-            rsi7_ok = (rsi_7 is None) or (rsi_7 <= 28.0)
-            stoch_ok = (stoch_val is None) or (stoch_val <= 24.0)
-            if rsi_14 <= 33.0 and rsi7_ok and bb_pos >= 0.78 and stoch_ok:
+            rsi7_ok = (rsi_7 is None) or (rsi_7 <= self.pulse_rsi_7_os)
+            stoch_ok = (stoch_val is None) or (stoch_val <= self.pulse_stoch_os)
+            if rsi_14 <= self.pulse_rsi_14_os and rsi7_ok and bb_pos >= self.pulse_bb_zone and stoch_ok:
                 st_txt = f"ST:{stoch_val:.0f}" if stoch_val is not None else "BB"
                 return "call", f"RSI:{rsi_14:.0f}•{st_txt}"
 
@@ -4594,18 +4797,14 @@ class AboodControlBot:
                 entry_time_str = datetime.fromtimestamp(real_entry_ts, tz=TZ_UTC3).strftime("%H:%M:%S")
                 sig_sym = self.format_signal_symbol(pair)
 
-                dir_block = (
-                    "┃ 🔴 <b>PUT DOWN 📉</b>\n┃ 📌 إذا أغلقت خضراء 🟢 ⬅️ بيع"
-                    if setup_dir == "put"
-                    else "┃ 🟢 <b>CALL UP 📈</b>\n┃ 📌 إذا أغلقت حمراء 🔴 ⬅️ شراء"
-                )
+                dir_line = "┃ 🔴 <b>PUT DOWN 📉</b>" if setup_dir == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
                 pulse_card = (
                     f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
                     f"┃ ⚡ <b>قنص سريع (Pulse • {setup_info})</b>\n"
                     f"┃ 🏛 <code>{sig_sym}</code>\n"
                     f"┃ ⏰ Entry  <code>{entry_time_str}</code> [UTC+3]\n"
                     f"┃ ⏱ Expiry  M1\n"
-                    f"{dir_block}\n"
+                    f"{dir_line}\n"
                     f"╰━━━━━━━━━━━━━━━╯"
                 )
                 posted_uid = self.enqueue_new_signal(pulse_card)
