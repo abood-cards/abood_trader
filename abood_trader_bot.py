@@ -270,36 +270,39 @@ def parse_external_signal_message(text: str, now_utc3: datetime) -> dict | None:
 # ==========================================
 def extract_future_outcomes_list(text: str) -> list[str]:
     """
-    يستخرج نتائج الصفقات من الرسائل الثلاث اليومية في قناة الإشارات المستقبلية:
+    يستخرج نتائج الصفقات بدقة عالية من رسائل الإشارات المستقبلية المجمعة أو الفردية:
     - "WIN_DIRECT": صح واحد (✔️ / ✅ / ✔ / ✓) -> ربح من أول دخول
-    - "WIN_MTG": صحين (✔️✔️ / ✅✅ / ✔✔ / ✓✓) -> ربح مع تدبيلة
+    - "WIN_MTG": صحين (✔️✔️ / ✅✅ / ✔✔ / ✓✓ أو علامة صح مزدوجة) -> ربح مع تدبيلة
     - "LOSS": خطأ (❌ / ✖ / ✗) -> خسارة
-    يتجاهل أي رسائل أخرى في القناة غير مرتبطة بالصفقات والنتائج.
+    يتجاهل الرسائل التعليمية أو المثبتة أو الإعلانات العامة غير المرتبطة بالصفقات.
     """
     if not text:
         return []
     u = text.upper()
-    if any(skip_k in u for skip_k in ("فيديو تعليمي", "رسالة مثبتة", "لنفترض", "إعلان", "مسابقة", "ملاحظة")):
+    if any(skip_k in u for skip_k in ("فيديو تعليمي", "رسالة مثبتة", "لنفترض", "إعلان", "مسابقة")):
         if not re.search(r'(?:CALL|PUT|WIN|LOSS|✅|❌|✔|✖|✓|✗)', u):
             return []
 
     outcomes = []
-    trade_matches = list(re.finditer(
-        r'(?:#?[A-Z]{2,6}/?[A-Z]{2,6}(?:[\s\-_]*OTC)?\s+)?\d{1,2}:\d{2}(?::\d{2})?\s+(?:\d{1,2}\s*M|M\s*\d{1,2})?\s*[^A-Za-z0-9\n]*(?:CALL|PUT)',
+    trade_headers = list(re.finditer(
+        r'(?:^|\n)\s*(?:#?[A-Z]{2,6}/?[A-Z]{2,6}(?:[\s\-_]*OTC)?\s+)?\d{1,2}:\d{2}(?::\d{2})?\s+(?:\d{1,2}\s*M|M\s*\d{1,2})\s*\n?\s*(?:CALL|PUT)\b',
         u,
-        re.IGNORECASE
+        re.IGNORECASE | re.MULTILINE
     ))
 
-    if len(trade_matches) >= 2:
-        for idx_m, m_obj in enumerate(trade_matches):
-            seg_start = m_obj.end()
-            seg_end = trade_matches[idx_m + 1].start() if (idx_m + 1) < len(trade_matches) else len(u)
-            seg = u[seg_start:seg_end]
+    if len(trade_headers) >= 2:
+        for i_h, h_match in enumerate(trade_headers):
+            seg_from = h_match.end()
+            seg_to = trade_headers[i_h + 1].start() if (i_h + 1) < len(trade_headers) else len(u)
+            block = u[seg_from:seg_to]
+            footer_cut = re.search(r'(?:توقيت\s*المنص|انتباه\s*زمن)', block)
+            if footer_cut:
+                block = block[:footer_cut.start()]
 
-            if re.search(r'(?:❌|✖|✗|\bLOSS\b)', seg):
+            if re.search(r'(?:❌|✖|✗|\bLOSS\b)', block):
                 outcomes.append("LOSS")
             else:
-                checks = re.findall(r'(?:✅|✔|☑|✓)', seg)
+                checks = re.findall(r'(?:✅|✔|☑|✓)', block)
                 if len(checks) >= 2:
                     outcomes.append("WIN_MTG")
                 elif len(checks) == 1:
@@ -1983,21 +1986,17 @@ class AboodControlBot:
     @staticmethod
     def _is_target_future_three_msg(text: str) -> bool:
         """
-        يركّز فقط على الرسائل الثلاث اليومية في قناة الإشارات المستقبلية:
-        1) EURUSD ... 1M (CALL/PUT)
-        2) EURGBP-OTC ... 1M (CALL/PUT)
-        3) USDJPY ... 15M (CALL/PUT)
-        ويتجاهل أي رسائل أخرى في القناة.
+        يركّز على رسائل قوائم الإشارات المستقبلية اليومية (1M و 15M بكافة أزواجها مثل EURUSD / EURGBP-OTC / USDJPY / GBPUSD)
+        ويتجاهل الرسائل التعليمية أو المثبتة أو العامة غير المرتبطة بقوائم الإشارات.
         """
         if not text:
             return False
         u = text.upper()
         if any(bad in u for bad in ("فيديو تعليمي", "رسالة مثبتة", "لنفترض", "إعلان", "مسابقة")):
             return False
-        has_pair = bool(re.search(r'\b(?:EURUSD|EURGBP[\s\-_]*OTC|USDJPY)\b', u))
-        has_tf = bool(re.search(r'\b(?:1\s*M|15\s*M)\b', u))
+        has_time_tf = bool(re.search(r'\d{1,2}:\d{2}\s+(?:\d{1,2}\s*M|M\s*\d{1,2})', u))
         has_dir = bool(re.search(r'\b(?:CALL|PUT)\b', u))
-        return has_pair and has_tf and has_dir
+        return has_time_tf and has_dir
 
     async def analyze_future_channel_period(self, start_str: str, end_str: str) -> str:
         start_dt = self._parse_dmy_date(start_str)
@@ -2035,7 +2034,7 @@ class AboodControlBot:
             else:
                 entity = raw_cid.lstrip("@")
 
-            async for msg in client.iter_messages(entity, limit=4000):
+            async for msg in client.iter_messages(entity, limit=8000):
                 if not msg or not msg.date:
                     continue
                 msg_dt_utc3 = msg.date.astimezone(TZ_UTC3)
