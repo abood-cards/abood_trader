@@ -473,6 +473,9 @@ class AboodControlBot:
         self.future_stats_date = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
         self.future_daily_records = []
         self.future_total_turnover = 0.0
+        self.future_channel_id = os.getenv("FUTURE_CHANNEL_ID", "-1003626313353").strip()
+        self.future_range_start_str = "01/11/2026"
+        self.future_range_end_str = "05/12/2026"
 
         # التشغيل المتعدد للخدمات (CHESS / SIGNALS / PULSE / FUTURE / JOCKER15M)
         self.selected_service_view = "CHESS"
@@ -690,6 +693,12 @@ class AboodControlBot:
                 self.future_mtg_steps = int(st.get("future_mtg_steps", 1))
                 self.future_mtg_multiplier = float(st.get("future_mtg_multiplier", 2.0))
                 self.future_entry_delay = float(st.get("future_entry_delay", 0.25))
+                if st.get("future_channel_id"):
+                    self.future_channel_id = str(st["future_channel_id"]).strip()
+                if st.get("future_range_start_str"):
+                    self.future_range_start_str = str(st["future_range_start_str"]).strip()
+                if st.get("future_range_end_str"):
+                    self.future_range_end_str = str(st["future_range_end_str"]).strip()
 
                 saved_engine = str(st.get("bot_engine_mode", "CHESS")).upper()
                 self.bot_engine_mode = saved_engine if saved_engine in ("CHESS", "SIGNALS", "PULSE", "FUTURE") else "CHESS"
@@ -764,6 +773,9 @@ class AboodControlBot:
                     "future_mtg_steps": self.future_mtg_steps,
                     "future_mtg_multiplier": self.future_mtg_multiplier,
                     "future_entry_delay": self.future_entry_delay,
+                    "future_channel_id": self.future_channel_id,
+                    "future_range_start_str": self.future_range_start_str,
+                    "future_range_end_str": self.future_range_end_str,
                     "pulse_stats_date": self.pulse_stats_date,
                     "pulse_daily_records": self.pulse_daily_records,
                     "pulse_total_turnover": self.pulse_total_turnover,
@@ -1690,6 +1702,7 @@ class AboodControlBot:
                     {"text": f"⏱ التأخير (+{self.future_entry_delay:g}ث)", "callback_data": "set_future_delay"}
                 ],
                 [
+                    {"text": "📊 تحليل فترة من القناة", "callback_data": "future_analyze_period"},
                     {"text": "🗑️ مسح الجدول المجدول", "callback_data": "future_clear_queue"}
                 ]
             ]
@@ -1868,6 +1881,145 @@ class AboodControlBot:
             f"📋 <b>إجمالي الجدول النشط الآن:</b> <code>{total_q}</code> صفقة (1M: <code>{c_1m}</code> | 15M: <code>{c_15m}</code>){past_note}\n"
             f"<i>يمكنك إرسال أو توجيه بقية الرسائل الآن، أو الضغط على «▶️ بدء التداول».</i>",
             self.build_main_keyboard()
+        )
+
+    @staticmethod
+    def _parse_dmy_date(val: str) -> datetime | None:
+        clean = (val or "").strip().replace("-", "/").replace(".", "/")
+        for fmt in ("%d/%m/%Y", "%d/%m/%y"):
+            try:
+                return datetime.strptime(clean, fmt).replace(tzinfo=TZ_UTC3)
+            except ValueError:
+                continue
+        return None
+
+    @staticmethod
+    def _classify_future_msg_outcome(text: str) -> str | None:
+        """
+        يركّز فقط على رسائل الإشارات والنتائج في القناة ويتجاهل الرسائل العامة/التعليمية/المثبتة.
+        يعيد "WIN" أو "LOSS" أو None إذا كانت الرسالة غير مرتبطة بنتيجة صفقة.
+        """
+        if not text:
+            return None
+        u = text.upper()
+        if any(skip_k in u for skip_k in ("فيديو تعليمي", "رسالة مثبتة", "لنفترض", "إعلان", "مسابقة", "VIP", "ملاحظة")):
+            if not re.search(r'(?:WIN|LOSS|✅|❌|✔|✖|ربح|خسارة)', u):
+                return None
+
+        has_loss = bool(re.search(r'(?:\bLOSS\b|❌|✖|خسارة)', u))
+        has_win = bool(re.search(r'(?:\bWIN\b|✅|✔|ربح)', u))
+
+        if has_loss and not has_win:
+            return "LOSS"
+        if has_win and not has_loss:
+            return "WIN"
+        if has_loss and has_win:
+            if re.search(r'(?:LOSS|❌|✖)\s*$', u.strip()):
+                return "LOSS"
+            return "WIN"
+        return None
+
+    async def analyze_future_channel_period(self, start_str: str, end_str: str) -> str:
+        start_dt = self._parse_dmy_date(start_str)
+        end_dt = self._parse_dmy_date(end_str)
+        if not start_dt or not end_dt:
+            return "⚠️ صيغة التاريخ غير صحيحة. استخدم الصيغة: <code>1/11/2026</code> إلى <code>5/12/2026</code>"
+
+        if start_dt > end_dt:
+            start_dt, end_dt = end_dt, start_dt
+
+        start_bound = start_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_bound = end_dt.replace(hour=23, minute=59, second=59, microsecond=0)
+
+        if not TELETHON_AVAILABLE or not (TG_API_ID and TG_API_HASH and TG_SESSION_STRING):
+            return (
+                "⚠️ <b>تحليل سجل القناة يتطلب ربط حساب Telethon</b> (<code>TG_API_ID</code> / <code>TG_API_HASH</code> / <code>TG_SESSION_STRING</code>) "
+                "لقراءة رسائل القناة التاريخية ضمن الفترة المحددة."
+            )
+
+        client = None
+        day_stats = {}
+        scanned_msgs = 0
+
+        try:
+            client = TelegramClient(StringSession(TG_SESSION_STRING), int(TG_API_ID), TG_API_HASH)
+            await client.connect()
+            if not await client.is_user_authorized():
+                return "❌ جلسة Telethon غير مصرح بها لقراءة القناة."
+
+            raw_cid = self.future_channel_id.strip()
+            if raw_cid.lstrip("-").isdigit():
+                clean_num = raw_cid.replace("-100", "").lstrip("-")
+                entity = int(f"-100{clean_num}")
+            else:
+                entity = raw_cid.lstrip("@")
+
+            async for msg in client.iter_messages(entity, limit=2500):
+                if not msg or not msg.date:
+                    continue
+                msg_dt_utc3 = msg.date.astimezone(TZ_UTC3)
+                if msg_dt_utc3 < start_bound:
+                    break
+                if msg_dt_utc3 > end_bound:
+                    continue
+
+                scanned_msgs += 1
+                txt = (msg.raw_text or "").strip()
+                outcome = self._classify_future_msg_outcome(txt)
+                if outcome in ("WIN", "LOSS"):
+                    d_key = msg_dt_utc3.strftime("%d/%m/%Y")
+                    if d_key not in day_stats:
+                        day_stats[d_key] = {"wins": 0, "losses": 0}
+                    if outcome == "WIN":
+                        day_stats[d_key]["wins"] += 1
+                    else:
+                        day_stats[d_key]["losses"] += 1
+        except Exception as e:
+            return f"⚠️ تعذر قراءة سجل القناة (<code>{self.future_channel_id}</code>): <code>{html.escape(str(e))}</code>"
+        finally:
+            if client:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+
+        if not day_stats:
+            return (
+                f"📊 <b>تحليل الإشارات المستقبلية</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"📢 <b>القناة:</b> <code>{self.future_channel_id}</code>\n"
+                f"📅 <b>الفترة:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code> ⬅️ <code>{end_dt.strftime('%d/%m/%Y')}</code>\n"
+                f"ℹ️ لم يتم العثور على صفقات رابحة أو خاسرة ضمن هذه الفترة (تم فحص {scanned_msgs} رسالة وتجاهل غير المرتبط منها)."
+            )
+
+        sorted_days = sorted(
+            day_stats.keys(),
+            key=lambda d_s: datetime.strptime(d_s, "%d/%m/%Y")
+        )
+
+        total_w = sum(day_stats[d]["wins"] for d in sorted_days)
+        total_l = sum(day_stats[d]["losses"] for d in sorted_days)
+        total_all = total_w + total_l
+        win_pct = (total_w / total_all * 100.0) if total_all > 0 else 0.0
+
+        day_lines = []
+        for d_s in sorted_days:
+            dw = day_stats[d_s]["wins"]
+            dl = day_stats[d_s]["losses"]
+            day_lines.append(f"• <code>{d_s}</code>: 🟢 ربح <b>{dw}</b> | 🔴 خسارة <b>{dl}</b>")
+
+        return (
+            f"📊 <b>تقرير تحليل الإشارات المستقبلية (يومي + إجمالي)</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"📢 <b>القناة:</b> <code>{self.future_channel_id}</code>\n"
+            f"📅 <b>من:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code>  <b>إلى:</b> <code>{end_dt.strftime('%d/%m/%Y')}</code>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🗓️ <b>التفصيل اليومي:</b>\n" + "\n".join(day_lines) + "\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"📈 <b>الإجمالي الكلي للفترة:</b>\n"
+            f"• إجمالي الصفقات المحسوبة: <b>{total_all}</b> (نسبة النجاح: <b>{win_pct:.1f}%</b>)\n"
+            f"• 🟢 إجمالي الرابحة: <b>{total_w}</b>\n"
+            f"• 🔴 إجمالي الخاسرة: <b>{total_l}</b>"
         )
 
     def build_limits_keyboard(self) -> dict:
@@ -2733,6 +2885,14 @@ class AboodControlBot:
                                     self.build_main_keyboard()
                                 )
                             continue
+                        elif data == "future_analyze_period":
+                            self.awaiting_input = "FUTURE_ANALYZE_START"
+                            await self.send_admin(
+                                f"📊 <b>تحليل صفقات الإشارات المستقبلية من القناة</b>\n"
+                                f"📢 القناة: <code>{self.future_channel_id}</code>\n"
+                                f"📅 أرسل الآن <b>تاريخ البداية</b> (مثال: <code>1/11/2026</code> أو <code>01/11/2026</code>):"
+                            )
+                            continue
                         elif data == "future_clear_queue":
                             self.future_pending_queue.clear()
                             self.refresh_mode_state()
@@ -3382,7 +3542,29 @@ class AboodControlBot:
                             continue
 
                         # معالجة مدخلات إعدادات قناة الإشارات
-                        if self.awaiting_input == "FUTURE_BATCH_INPUT":
+                        if self.awaiting_input == "FUTURE_ANALYZE_START":
+                            if self._parse_dmy_date(text):
+                                self.future_range_start_str = text.strip()
+                                self.awaiting_input = "FUTURE_ANALYZE_END"
+                                await self.send_admin(
+                                    f"✅ تاريخ البداية: <code>{self.future_range_start_str}</code>\n"
+                                    f"📅 أرسل الآن <b>تاريخ النهاية</b> (مثال: <code>5/12/2026</code>):"
+                                )
+                            else:
+                                await self.send_admin("⚠️ صيغة التاريخ غير صحيحة. أرسل مثل: <code>1/11/2026</code>")
+                            continue
+                        elif self.awaiting_input == "FUTURE_ANALYZE_END":
+                            if self._parse_dmy_date(text):
+                                self.future_range_end_str = text.strip()
+                                self._save_bot_state()
+                                self.awaiting_input = None
+                                await self.send_admin("⏳ جاري فحص رسائل القناة وفرز الصفقات والنتائج وتجاهل غير المتعلق بها...")
+                                rep_txt = await self.analyze_future_channel_period(self.future_range_start_str, self.future_range_end_str)
+                                await self.send_admin(rep_txt, self.build_main_keyboard())
+                            else:
+                                await self.send_admin("⚠️ صيغة التاريخ غير صحيحة. أرسل مثل: <code>5/12/2026</code>")
+                            continue
+                        elif self.awaiting_input == "FUTURE_BATCH_INPUT":
                             await self.ingest_future_signals_text(text)
                             continue
                         elif self.awaiting_input == "FUTURE_BASE_AMOUNT":
