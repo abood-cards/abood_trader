@@ -268,6 +268,60 @@ def parse_external_signal_message(text: str, now_utc3: datetime) -> dict | None:
 # ==========================================
 # دوال حساب المؤشرات الفنية (بدون مكتبات خارجية)
 # ==========================================
+def extract_future_outcomes_list(text: str) -> list[str]:
+    """
+    يستخرج نتائج الصفقات من الرسائل الثلاث اليومية في قناة الإشارات المستقبلية:
+    - "WIN_DIRECT": صح واحد (✔️ / ✅ / ✔ / ✓) -> ربح من أول دخول
+    - "WIN_MTG": صحين (✔️✔️ / ✅✅ / ✔✔ / ✓✓) -> ربح مع تدبيلة
+    - "LOSS": خطأ (❌ / ✖ / ✗) -> خسارة
+    يتجاهل أي رسائل أخرى في القناة غير مرتبطة بالصفقات والنتائج.
+    """
+    if not text:
+        return []
+    u = text.upper()
+    if any(skip_k in u for skip_k in ("فيديو تعليمي", "رسالة مثبتة", "لنفترض", "إعلان", "مسابقة", "ملاحظة")):
+        if not re.search(r'(?:CALL|PUT|WIN|LOSS|✅|❌|✔|✖|✓|✗)', u):
+            return []
+
+    outcomes = []
+    trade_matches = list(re.finditer(
+        r'(?:#?[A-Z]{2,6}/?[A-Z]{2,6}(?:[\s\-_]*OTC)?\s+)?\d{1,2}:\d{2}(?::\d{2})?\s+(?:\d{1,2}\s*M|M\s*\d{1,2})?\s*[^A-Za-z0-9\n]*(?:CALL|PUT)',
+        u,
+        re.IGNORECASE
+    ))
+
+    if len(trade_matches) >= 2:
+        for idx_m, m_obj in enumerate(trade_matches):
+            seg_start = m_obj.end()
+            seg_end = trade_matches[idx_m + 1].start() if (idx_m + 1) < len(trade_matches) else len(u)
+            seg = u[seg_start:seg_end]
+
+            if re.search(r'(?:❌|✖|✗|\bLOSS\b)', seg):
+                outcomes.append("LOSS")
+            else:
+                checks = re.findall(r'(?:✅|✔|☑|✓)', seg)
+                if len(checks) >= 2:
+                    outcomes.append("WIN_MTG")
+                elif len(checks) == 1:
+                    outcomes.append("WIN_DIRECT")
+        if outcomes:
+            return outcomes
+
+    if re.search(r'(?:❌|✖|✗|\bLOSS\b|خسارة)', u):
+        if not re.search(r'(?:✅|✔|☑|✓|\bWIN\b)', u):
+            return ["LOSS"]
+        if re.search(r'(?:❌|✖|✗|\bLOSS\b)\s*$', u.strip()):
+            return ["LOSS"]
+
+    checks_all = re.findall(r'(?:✅|✔|☑|✓)', u)
+    if len(checks_all) >= 2:
+        return ["WIN_MTG"]
+    if len(checks_all) == 1 or re.search(r'(?:\bWIN\b|ربح)', u):
+        return ["WIN_DIRECT"]
+
+    return []
+
+
 def parse_jocker15m_signal(text: str, now_utc3: datetime) -> dict | None:
     if not text:
         return None
@@ -476,6 +530,8 @@ class AboodControlBot:
         self.future_channel_id = os.getenv("FUTURE_CHANNEL_ID", "-1003626313353").strip()
         self.future_range_start_str = "01/11/2026"
         self.future_range_end_str = "05/12/2026"
+        self.future_auto_watch_enabled = True
+        self.future_last_auto_digest_date = ""
 
         # التشغيل المتعدد للخدمات (CHESS / SIGNALS / PULSE / FUTURE / JOCKER15M)
         self.selected_service_view = "CHESS"
@@ -1919,6 +1975,30 @@ class AboodControlBot:
             return "WIN"
         return None
 
+    @staticmethod
+    def _is_real_market_open_day(dt_utc3: datetime) -> bool:
+        # أيام السوق الحقيقي المفتوح: الإثنين (0) إلى الجمعة (4) — يستثني السبت (5) والأحد (6)
+        return dt_utc3.weekday() in (0, 1, 2, 3, 4)
+
+    @staticmethod
+    def _is_target_future_three_msg(text: str) -> bool:
+        """
+        يركّز فقط على الرسائل الثلاث اليومية في قناة الإشارات المستقبلية:
+        1) EURUSD ... 1M (CALL/PUT)
+        2) EURGBP-OTC ... 1M (CALL/PUT)
+        3) USDJPY ... 15M (CALL/PUT)
+        ويتجاهل أي رسائل أخرى في القناة.
+        """
+        if not text:
+            return False
+        u = text.upper()
+        if any(bad in u for bad in ("فيديو تعليمي", "رسالة مثبتة", "لنفترض", "إعلان", "مسابقة")):
+            return False
+        has_pair = bool(re.search(r'\b(?:EURUSD|EURGBP[\s\-_]*OTC|USDJPY)\b', u))
+        has_tf = bool(re.search(r'\b(?:1\s*M|15\s*M)\b', u))
+        has_dir = bool(re.search(r'\b(?:CALL|PUT)\b', u))
+        return has_pair and has_tf and has_dir
+
     async def analyze_future_channel_period(self, start_str: str, end_str: str) -> str:
         start_dt = self._parse_dmy_date(start_str)
         end_dt = self._parse_dmy_date(end_str)
@@ -1940,6 +2020,7 @@ class AboodControlBot:
         client = None
         day_stats = {}  # "DD/MM/YYYY" -> {"direct": int, "mtg": int, "loss": int}
         scanned_msgs = 0
+        matched_three_msgs = 0
 
         try:
             client = TelegramClient(StringSession(TG_SESSION_STRING), int(TG_API_ID), TG_API_HASH)
@@ -1954,7 +2035,7 @@ class AboodControlBot:
             else:
                 entity = raw_cid.lstrip("@")
 
-            async for msg in client.iter_messages(entity, limit=3500):
+            async for msg in client.iter_messages(entity, limit=4000):
                 if not msg or not msg.date:
                     continue
                 msg_dt_utc3 = msg.date.astimezone(TZ_UTC3)
@@ -1964,8 +2045,15 @@ class AboodControlBot:
                     continue
 
                 scanned_msgs += 1
+                if not self._is_real_market_open_day(msg_dt_utc3):
+                    continue
+
                 txt = (msg.raw_text or "").strip()
-                found_outcomes = self._extract_future_outcomes_from_msg(txt)
+                if not self._is_target_future_three_msg(txt):
+                    continue
+
+                matched_three_msgs += 1
+                found_outcomes = extract_future_outcomes_list(txt)
                 if found_outcomes:
                     d_key = msg_dt_utc3.strftime("%d/%m/%Y")
                     if d_key not in day_stats:
@@ -1988,11 +2076,12 @@ class AboodControlBot:
 
         if not day_stats:
             return (
-                f"📊 <b>تحليل الإشارات المستقبلية</b>\n"
+                f"📊 <b>تحليل الإشارات المستقبلية (الرسائل الثلاث • أيام السوق المفتوح)</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"📢 <b>القناة:</b> <code>{self.future_channel_id}</code>\n"
                 f"📅 <b>الفترة:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code> ⬅️ <code>{end_dt.strftime('%d/%m/%Y')}</code>\n"
-                f"ℹ️ لم يتم العثور على صفقات ضمن هذه الفترة (تم فحص {scanned_msgs} رسالة وتجاهل غير المرتبط منها)."
+                f"ℹ️ لم يتم العثور على نتائج للرسائل الثلاث في أيام السوق الحقيقي المفتوح ضمن هذه الفترة "
+                f"(تم فحص {scanned_msgs} رسالة وتجاهل غير المرتبط بها)."
             )
 
         sorted_days = sorted(
@@ -2022,12 +2111,13 @@ class AboodControlBot:
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"📢 <b>القناة:</b> <code>{self.future_channel_id}</code>\n"
             f"📅 <b>من:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code>  <b>إلى:</b> <code>{end_dt.strftime('%d/%m/%Y')}</code>\n"
+            f"📌 <b>النطاق:</b> الرسائل الثلاث اليومية فقط (أيام السوق الحقيقي المفتوح • رسائل مطابقة: <code>{matched_three_msgs}</code>)\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🗓️ <b>التفصيل اليومي:</b>\n" + "\n".join(day_lines) + "\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"📈 <b>الإجمالي الكلي للفترة:</b>\n"
             f"• إجمالي الصفقات المحسوبة: <b>{total_all}</b> (نسبة النجاح: <b>{win_pct:.1f}%</b>)\n"
-            f"• 🟢 إجمالي الرابحة: <b>{tot_wins}</b> (صح واحد ✅: <b>{tot_direct}</b> | صحين ✅✅: <b>{tot_mtg}</b>)\n"
+            f"• 🟢 إجمالي الرابحة: <b>{tot_wins}</b> (صح واحد ✔️: <b>{tot_direct}</b> | صحين ✔️✔️: <b>{tot_mtg}</b>)\n"
             f"• 🔴 إجمالي الخاسرة (❌): <b>{tot_loss}</b>"
         )
 
@@ -5844,6 +5934,77 @@ class AboodControlBot:
                 self.refresh_mode_state()
                 log("PULSE_LOCK", f"🎯 تجهيز قنص سريع على {sig_sym} ({setup_dir.upper()} | {setup_info}) — الدخول عند بداية الشمعة: {entry_time_str} [UTC+3]")
 
+    async def future_three_daily_watcher_loop(self):
+        """
+        يراقب الرسائل الثلاث اليومية في قناة الإشارات المستقبلية (EURUSD 1M / EURGBP-OTC 1M / USDJPY 15M)
+        في أيام السوق الحقيقي المفتوح (الإثنين - الجمعة) فقط، ويرسل ملخصها إلى القناة الخاصة (CHANNEL_ID) مرة واحدة يوميًا.
+        """
+        if not TELETHON_AVAILABLE or not (TG_API_ID and TG_API_HASH and TG_SESSION_STRING):
+            return
+
+        while True:
+            await asyncio.sleep(60)
+            now_utc3 = datetime.now(tz=TZ_UTC3)
+            today_str = now_utc3.strftime("%Y-%m-%d")
+            if self.future_last_auto_digest_date == today_str:
+                continue
+            if not self._is_real_market_open_day(now_utc3):
+                continue
+
+            client = None
+            try:
+                client = TelegramClient(StringSession(TG_SESSION_STRING), int(TG_API_ID), TG_API_HASH)
+                await client.connect()
+                if not await client.is_user_authorized():
+                    continue
+
+                raw_cid = self.future_channel_id.strip()
+                entity = int(f"-100{raw_cid.replace('-100', '').lstrip('-')}") if raw_cid.lstrip("-").isdigit() else raw_cid.lstrip("@")
+
+                collected = []
+                seen_cats = set()
+                async for msg in client.iter_messages(entity, limit=80):
+                    if not msg or not msg.date:
+                        continue
+                    m_dt = msg.date.astimezone(TZ_UTC3)
+                    if m_dt.strftime("%Y-%m-%d") != today_str:
+                        if m_dt < now_utc3.replace(hour=0, minute=0, second=0, microsecond=0):
+                            break
+                        continue
+                    txt = (msg.raw_text or "").strip()
+                    if not self._is_target_future_three_msg(txt):
+                        continue
+                    u_txt = txt.upper()
+                    if "EURUSD" in u_txt and "1M" in u_txt:
+                        cat_k = "EURUSD_1M"
+                    elif "EURGBP" in u_txt and "1M" in u_txt:
+                        cat_k = "EURGBP_1M"
+                    elif "USDJPY" in u_txt and "15M" in u_txt:
+                        cat_k = "USDJPY_15M"
+                    else:
+                        continue
+                    if cat_k not in seen_cats:
+                        seen_cats.add(cat_k)
+                        collected.append(txt)
+
+                if len(seen_cats) == 3 and CHANNEL_ID and "ضع_" not in str(CHANNEL_ID):
+                    self.future_last_auto_digest_date = today_str
+                    digest_body = "\n\n━━━━━━━━━━━━━━━\n\n".join(reversed(collected))
+                    await self.send_channel(
+                        f"🗓️ <b>إشارات المستقبلية اليومية (السوق المفتوح)</b>\n"
+                        f"📅 <code>{now_utc3.strftime('%d/%m/%Y')}</code> [UTC+3]\n\n"
+                        f"{digest_body}"
+                    )
+                    log("FUTURE_3_AUTO", f"تم إرسال الرسائل الثلاث اليومية للقناة ليوم {today_str} ✅")
+            except Exception:
+                pass
+            finally:
+                if client:
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+
     async def run(self):
         headers = {
             "Origin": "https://pocketoption.com",
@@ -5860,6 +6021,7 @@ class AboodControlBot:
             asyncio.create_task(self.pulse_auto_hunter_loop())
             asyncio.create_task(self.precision_entry_watcher())
             asyncio.create_task(self.daily_midnight_stats_scheduler())
+            asyncio.create_task(self.future_three_daily_watcher_loop())
 
             await self.send_admin(self.format_dashboard_text(), self.build_main_keyboard())
 
