@@ -2222,34 +2222,57 @@ class AboodControlBot:
 
     def format_sorted_future_schedule_chunks(self) -> list[str]:
         """
-        يرتّب الإشارات المستخرجة من الفترة حسب الوقت (من 00:00 إلى 23:59)
-        ويضع بجانب كل إشارة نتيجتها (ربح مباشر / ربح تدبيلة / خسارة) في شكل جدول منسق.
+        ينظّم الإشارات المستخرجة من الفترة بحيث يظهر:
+        تاريخ اليوم (📅 DD/MM/YYYY)
+        وتحته صفقات ذلك اليوم مرتبة حسب الوقت (00:00 -> 23:59) ومختصرة وبجانب كل صفقة نتيجتها (✔️ / ✔️✔️ / ❌)
+        مع تكرار ذلك لكل يوم في الفترة.
         """
         if not self.last_future_analyzed_trades:
             return ["ℹ️ لا توجد إشارات محللة محفوظة بعد. اضغط أولاً على <b>«📊 تحليل فترة من القناة»</b>."]
 
+        by_day = {}
+        for t in self.last_future_analyzed_trades:
+            by_day.setdefault(t["date"], []).append(t)
+
+        sorted_days = sorted(by_day.keys(), key=lambda d_s: datetime.strptime(d_s, "%d/%m/%Y"))
+
         header = (
-            f"📅 <b>جدول الإشارات المستقبلية المرتبة حسب الوقت</b>\n"
-            f"🗓️ <b>الفترة:</b> <code>{self.last_future_analyzed_range}</code> | <b>العدد:</b> <code>{len(self.last_future_analyzed_trades)}</code> إشارة\n"
+            f"🗓️ <b>جدول الإشارات المستقبلية اليومي المرتب بالوقت</b>\n"
+            f"📆 <b>الفترة:</b> <code>{self.last_future_analyzed_range}</code> | <b>الإجمالي:</b> <code>{len(self.last_future_analyzed_trades)}</code> صفقة\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
         )
-        lines = []
-        for idx, t in enumerate(self.last_future_analyzed_trades, start=1):
-            d_icon = "🟢" if t["dir"] == "CALL" else "🔴"
-            lines.append(
-                f"{idx}. ⏰ <code>{t['time']}</code> | <b>{t['pair']}</b> ({t['tf']}) | {d_icon} {t['dir']} ⬅️ <b>{t['badge']}</b> <i>[{t['date']}]</i>"
-            )
+
+        day_blocks = []
+        for d_s in sorted_days:
+            d_trades = sorted(by_day[d_s], key=lambda x: x["sort_mins"])
+            w_cnt = sum(1 for x in d_trades if x["outcome"] in ("WIN_DIRECT", "WIN_MTG"))
+            l_cnt = sum(1 for x in d_trades if x["outcome"] == "LOSS")
+            block_lines = [
+                f"📅 <b>{d_s}</b>  <i>(🟢 {w_cnt} | 🔴 {l_cnt})</i>"
+            ]
+            for t in d_trades:
+                if t["outcome"] == "WIN_DIRECT":
+                    res_s = "✔️"
+                elif t["outcome"] == "WIN_MTG":
+                    res_s = "✔️✔️"
+                else:
+                    res_s = "❌"
+                d_arrow = "🟢" if t["dir"] == "CALL" else "🔴"
+                block_lines.append(
+                    f"• <code>{t['time']}</code> | <b>{t['pair']}</b> ({t['tf']}) {d_arrow} <b>{t['dir']}</b> ⬅️ {res_s}"
+                )
+            day_blocks.append("\n".join(block_lines))
 
         chunks = []
         cur_txt = header
-        for ln in lines:
-            if len(cur_txt) + len(ln) + 2 > 3800:
-                chunks.append(cur_txt)
-                cur_txt = ln + "\n"
+        for blk in day_blocks:
+            if len(cur_txt) + len(blk) + 4 > 3800:
+                chunks.append(cur_txt.strip())
+                cur_txt = blk + "\n\n"
             else:
-                cur_txt += ln + "\n"
+                cur_txt += blk + "\n\n"
         if cur_txt.strip():
-            chunks.append(cur_txt)
+            chunks.append(cur_txt.strip())
         return chunks
 
     @staticmethod
