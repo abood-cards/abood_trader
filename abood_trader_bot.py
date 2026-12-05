@@ -2253,13 +2253,14 @@ class AboodControlBot:
         return chunks
 
     @staticmethod
-    def _extract_jocker15m_msg_outcome(text: str) -> str | None:
+    def _parse_jocker_outcome_details(text: str, msg_dt_utc3: datetime) -> dict | None:
         """
-        يستخرج نتيجة صفقة Jocker15M (15 دقيقة) من رسائل قناة joker Trading 15M:
-        - يتجاهل رسائل الإشارات الأولية التي لا تحتوي على نتيجة (مثل 15 minutos بدون نتيجة).
-        - يقرأ رسائل النتيجة أسفل الصفقة:
-          * LOSS إذا ظهرت كلمة LOSS أو ❌ أو ✖ أو ✗
-          * WIN إذا ظهرت ✅ أو ✔ أو ☑ أو ✓ أو WIN (مع عدم وجود LOSS)
+        يحلل رسالة النتيجة في قناة Jocker15M بدقة:
+        - يتجاهل رسائل الإشارات الأولية (التي تحتوي على 15 minutos ولا تحتوي على نتيجة).
+        - يقرأ نوع النتيجة:
+          * "LOSS": إذا ظهرت كلمة LOSS أو ❌ أو ✖ أو ✗ أو صيغة loss✅2G (تُعتمد خسارة فورًا).
+          * "WIN_MTG1": إذا ظهرت ✅1G / 1G مع علامة صح أو تأخر وصول النتيجة ~30 دقيقة من وقت الصفقة.
+          * "WIN_DIRECT": إذا ظهرت ✅ / ✔ / WIN بدون 1G/2G/LOSS.
         """
         if not text:
             return None
@@ -2270,13 +2271,33 @@ class AboodControlBot:
         if "15 MINUTOS" in u and not re.search(r'(?:✅|❌|✔|✖|✗|\bLOSS\b)', u):
             return None
 
+        if not re.search(r'(?:✅|❌|✔|✖|✗|\bLOSS\b|\bWIN\b)', u):
+            return None
+
+        tm = re.search(r'(?<!\d)(\d{1,2}):(\d{2})(?::(\d{2}))?(?!\d)', u)
+        elapsed_mins = None
+        if tm:
+            sh, sm = int(tm.group(1)), int(tm.group(2))
+            if 0 <= sh <= 23 and 0 <= sm <= 59:
+                sig_dt = msg_dt_utc3.replace(hour=sh, minute=sm, second=0, microsecond=0)
+                diff_sec = (msg_dt_utc3 - sig_dt).total_seconds()
+                if diff_sec < -43200:
+                    diff_sec += 86400
+                elif diff_sec > 43200:
+                    diff_sec -= 86400
+                elapsed_mins = diff_sec / 60.0
+
         if re.search(r'(?:\bLOSS\b|❌|✖|✗|خسارة)', u):
-            return "LOSS"
+            return {"kind": "LOSS", "elapsed_mins": elapsed_mins}
 
-        if re.search(r'(?:✅|✔|☑|✓|\bWIN\b|ربح)', u):
-            return "WIN"
+        has_1g_tag = bool(re.search(r'\b1G\b', u))
+        if has_1g_tag:
+            return {"kind": "WIN_MTG1", "elapsed_mins": elapsed_mins}
 
-        return None
+        if elapsed_mins is not None and 24.0 <= elapsed_mins <= 36.0:
+            return {"kind": "WIN_MTG1", "elapsed_mins": elapsed_mins}
+
+        return {"kind": "WIN_DIRECT", "elapsed_mins": elapsed_mins}
 
     async def analyze_jocker15m_channel_period(self, start_str: str, end_str: str) -> str:
         start_dt = self._parse_dmy_date(start_str)
@@ -2297,7 +2318,7 @@ class AboodControlBot:
             )
 
         client = None
-        day_stats = {}  # "DD/MM/YYYY" -> {"wins": int, "losses": int}
+        day_stats = {}  # "DD/MM/YYYY" -> {"direct": int, "mtg1": int, "loss": int}
         scanned_msgs = 0
 
         try:
@@ -2324,15 +2345,18 @@ class AboodControlBot:
 
                 scanned_msgs += 1
                 txt = (msg.raw_text or "").strip()
-                oc = self._extract_jocker15m_msg_outcome(txt)
-                if oc in ("WIN", "LOSS"):
+                parsed_oc = self._parse_jocker_outcome_details(txt, msg_dt_utc3)
+                if parsed_oc:
                     d_key = msg_dt_utc3.strftime("%d/%m/%Y")
                     if d_key not in day_stats:
-                        day_stats[d_key] = {"wins": 0, "losses": 0}
-                    if oc == "WIN":
-                        day_stats[d_key]["wins"] += 1
-                    else:
-                        day_stats[d_key]["losses"] += 1
+                        day_stats[d_key] = {"direct": 0, "mtg1": 0, "loss": 0}
+                    k_type = parsed_oc["kind"]
+                    if k_type == "WIN_DIRECT":
+                        day_stats[d_key]["direct"] += 1
+                    elif k_type == "WIN_MTG1":
+                        day_stats[d_key]["mtg1"] += 1
+                    elif k_type == "LOSS":
+                        day_stats[d_key]["loss"] += 1
         except Exception as e:
             return f"⚠️ تعذر قراءة سجل قناة Jocker15M (<code>{self.jocker_chat_id}</code>): <code>{html.escape(str(e))}</code>"
         finally:
@@ -2356,26 +2380,34 @@ class AboodControlBot:
             key=lambda d_s: datetime.strptime(d_s, "%d/%m/%Y")
         )
 
-        tot_w = sum(day_stats[d]["wins"] for d in sorted_days)
-        tot_l = sum(day_stats[d]["losses"] for d in sorted_days)
+        tot_direct = sum(day_stats[d]["direct"] for d in sorted_days)
+        tot_mtg1 = sum(day_stats[d]["mtg1"] for d in sorted_days)
+        tot_w = tot_direct + tot_mtg1
+        tot_l = sum(day_stats[d]["loss"] for d in sorted_days)
         tot_all = tot_w + tot_l
+        win_pct = (tot_w / tot_all * 100.0) if tot_all > 0 else 0.0
 
-        day_lines = [
-            f"• <code>{d_s}</code>: 🟢 رابحة <b>{day_stats[d_s]['wins']}</b> | 🔴 خاسرة <b>{day_stats[d_s]['losses']}</b>"
-            for d_s in sorted_days
-        ]
+        day_lines = []
+        for d_s in sorted_days:
+            dd = day_stats[d_s]["direct"]
+            dm = day_stats[d_s]["mtg1"]
+            dw = dd + dm
+            dl = day_stats[d_s]["loss"]
+            day_lines.append(
+                f"• <code>{d_s}</code>: 🟢 رابحة <b>{dw}</b> (مباشر: <b>{dd}</b> | تدبيلة 1G: <b>{dm}</b>) | 🔴 خاسرة <b>{dl}</b>"
+            )
 
         return (
-            f"🃏 <b>إحصائيات Jocker15M (15 دقيقة)</b>\n"
+            f"🃏 <b>إحصائيات Jocker15M الدقيقة (15 دقيقة)</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"📅 <b>الفترة:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code> ⬅️ <code>{end_dt.strftime('%d/%m/%Y')}</code>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🗓️ <b>في كل يوم:</b>\n" + "\n".join(day_lines) + "\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"📈 <b>إجمالي الفترة:</b>\n"
-            f"• 🟢 إجمالي الرابحة: <b>{tot_w}</b>\n"
+            f"• 🟢 إجمالي الرابحة: <b>{tot_w}</b> (مباشر: <b>{tot_direct}</b> | تدبيلة 1G: <b>{tot_mtg1}</b>)\n"
             f"• 🔴 إجمالي الخاسرة: <b>{tot_l}</b>\n"
-            f"• 📊 مجموع الصفقات: <b>{tot_all}</b>"
+            f"• 📊 مجموع الصفقات: <b>{tot_all}</b> (نسبة النجاح: <b>{win_pct:.1f}%</b>)"
         )
 
     def build_future_schedule_html_file_bytes(self) -> tuple[str, bytes]:
@@ -2445,20 +2477,32 @@ class AboodControlBot:
 </html>"""
         return filename, html_doc.encode("utf-8")
 
-    async def send_admin_document(self, filename: str, content_bytes: bytes, caption: str):
+    async def send_admin_document(self, filename: str, content_bytes: bytes, caption: str) -> bool:
         if not self.http_session:
-            return
+            return False
         url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
-        form = aiohttp.FormData()
-        form.add_field("chat_id", str(ADMIN_CHAT_ID))
-        form.add_field("caption", caption[:1024])
-        form.add_field("parse_mode", "HTML")
-        form.add_field("document", content_bytes, filename=filename, content_type="text/html; charset=utf-8")
-        try:
-            async with self.http_session.post(url, data=form, timeout=aiohttp.ClientTimeout(total=25.0)) as resp:
-                await resp.json()
-        except Exception as e:
-            log("TG_DOC_WARN", f"تعذر إرسال الملف: {e}")
+        for attempt in range(1, 4):
+            form = aiohttp.FormData()
+            form.add_field("chat_id", str(ADMIN_CHAT_ID))
+            form.add_field("caption", caption[:1024])
+            form.add_field("parse_mode", "HTML")
+            form.add_field(
+                "document",
+                content_bytes,
+                filename=filename,
+                content_type="text/html; charset=utf-8"
+            )
+            try:
+                async with self.http_session.post(url, data=form, timeout=aiohttp.ClientTimeout(total=30.0)) as resp:
+                    res = await resp.json()
+                    if res and res.get("ok"):
+                        log("TG_DOC_OK", f"تم إرسال ملف التقرير {filename} بنجاح ✅")
+                        return True
+                    log("TG_DOC_ERR", f"فشل إرسال الملف ({filename}): {res}")
+            except Exception as e:
+                log("TG_DOC_WARN", f"محاولة {attempt} لإرسال الملف {filename} فشلت: {e}")
+            await asyncio.sleep(0.6 * attempt)
+        return False
 
     def build_limits_keyboard(self) -> dict:
         en_btn = (
@@ -3328,11 +3372,13 @@ class AboodControlBot:
                                 await self.send_admin("ℹ️ لا توجد إشارات محللة محفوظة بعد. اضغط أولاً على <b>«📊 تحليل فترة من القناة»</b>.", self.build_main_keyboard())
                                 continue
                             fname, fbytes = self.build_future_schedule_html_file_bytes()
-                            await self.send_admin_document(
+                            sent_ok = await self.send_admin_document(
                                 fname,
                                 fbytes,
                                 f"📄 <b>ملف جدول الإشارات المستقبلية المرتب بالوقت</b>\n📅 الفترة: <code>{self.last_future_analyzed_range}</code>\n📌 كل يوم في يومه ومرتب حسب التوقيت مع نتيجة كل إشارة."
                             )
+                            if not sent_ok:
+                                await self.send_admin("⚠️ تعذر إرسال الملف المرفق مباشرة، سيتم إرسال الجدول المرتب نصيًا:")
                             chunks = self.format_sorted_future_schedule_chunks()
                             for ch_txt in chunks:
                                 await self.send_admin(ch_txt)
