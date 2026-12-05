@@ -607,6 +607,9 @@ class AboodControlBot:
         self.future_range_end_str = "05/12/2026"
         self.future_auto_watch_enabled = True
         self.future_last_auto_digest_date = ""
+        self.future_win_limit_enabled = False
+        self.future_win_target_total = 4
+        self.future_win_remaining = 4
         self.last_future_analyzed_trades = []
         self.last_future_analyzed_range = ""
         self.jocker_range_start_str = "01/11/2026"
@@ -828,6 +831,9 @@ class AboodControlBot:
                 self.future_mtg_steps = int(st.get("future_mtg_steps", 1))
                 self.future_mtg_multiplier = float(st.get("future_mtg_multiplier", 2.0))
                 self.future_entry_delay = float(st.get("future_entry_delay", 0.25))
+                self.future_win_limit_enabled = bool(st.get("future_win_limit_enabled", False))
+                self.future_win_target_total = int(st.get("future_win_target_total", 4))
+                self.future_win_remaining = int(st.get("future_win_remaining", self.future_win_target_total))
                 if st.get("future_channel_id"):
                     self.future_channel_id = str(st["future_channel_id"]).strip()
                 if st.get("future_range_start_str"):
@@ -908,6 +914,9 @@ class AboodControlBot:
                     "future_mtg_steps": self.future_mtg_steps,
                     "future_mtg_multiplier": self.future_mtg_multiplier,
                     "future_entry_delay": self.future_entry_delay,
+                    "future_win_limit_enabled": self.future_win_limit_enabled,
+                    "future_win_target_total": self.future_win_target_total,
+                    "future_win_remaining": self.future_win_remaining,
                     "future_channel_id": self.future_channel_id,
                     "future_range_start_str": self.future_range_start_str,
                     "future_range_end_str": self.future_range_end_str,
@@ -1838,6 +1847,16 @@ class AboodControlBot:
                 [
                     {"text": f"✖️ حجم التدبيل ({fmult_lbl})", "callback_data": "set_future_mult"},
                     {"text": f"⏱ التأخير (+{self.future_entry_delay:g}ث)", "callback_data": "set_future_delay"}
+                ],
+                [
+                    {
+                        "text": f"🎯 حد الرابحة: {'🟢' if self.future_win_limit_enabled else '🔴'} (متبقي {self.future_win_remaining})",
+                        "callback_data": "toggle_future_win_limit"
+                    },
+                    {
+                        "text": f"🔢 هدف الرابحة ({self.future_win_target_total})",
+                        "callback_data": "set_future_win_target"
+                    }
                 ],
                 [
                     {"text": "📊 تحليل فترة من القناة", "callback_data": "future_analyze_period"},
@@ -3375,6 +3394,18 @@ class AboodControlBot:
                             self.awaiting_input = "PULSE_DELAY"
                             await self.send_admin("⏱ أرسل تأخير الدخول الإضافي بالثواني (مثال: <code>0.35</code> أو <code>0.45</code>):")
                             continue
+                        elif data == "toggle_future_win_limit":
+                            self.future_win_limit_enabled = not self.future_win_limit_enabled
+                            if self.future_win_limit_enabled and self.future_win_remaining <= 0:
+                                self.future_win_remaining = max(1, int(self.future_win_target_total))
+                            self._save_bot_state()
+                        elif data == "set_future_win_target":
+                            self.awaiting_input = "FUTURE_WIN_TARGET"
+                            await self.send_admin(
+                                "🔢 أرسل الآن <b>عدد الصفقات الرابحة المطلوبة</b> في الإشارات المستقبلية (مثال: <code>4</code>):\n"
+                                "<i>(عند كل صفقة رابحة ينقص 1، وعند كل خسارة يُضاف +3 على المتبقي حتى يصل إلى 0 ويتوقف تلقائيًا)</i>"
+                            )
+                            continue
                         elif data == "future_add_batch":
                             self.awaiting_input = "FUTURE_BATCH_INPUT"
                             await self.send_admin(
@@ -4126,6 +4157,23 @@ class AboodControlBot:
                         elif self.awaiting_input == "FUTURE_BATCH_INPUT":
                             await self.ingest_future_signals_text(text)
                             continue
+                        elif self.awaiting_input == "FUTURE_WIN_TARGET":
+                            try:
+                                wt = int(text.strip())
+                                if 1 <= wt <= 200:
+                                    self.future_win_target_total = wt
+                                    self.future_win_remaining = wt
+                                    self.future_win_limit_enabled = True
+                                    self._save_bot_state()
+                                    self.awaiting_input = None
+                                    await self.send_admin(
+                                        f"✅ تم تفعيل <b>حد الصفقات الرابحة للمستقبلية</b> بـ <b>{wt}</b> صفقات (المتبقي الآن: <b>{wt}</b>).",
+                                        self.build_main_keyboard()
+                                    )
+                                else:
+                                    await self.send_admin("⚠️ أدخل رقمًا بين 1 و 200 (مثال: <code>4</code>):")
+                            except ValueError:
+                                await self.send_admin("⚠️ أرسل رقمًا صحيحًا (مثال: <code>4</code>):")
                         elif self.awaiting_input == "FUTURE_BASE_AMOUNT":
                             try:
                                 val = float(text.replace("$", ""))
@@ -5132,6 +5180,34 @@ class AboodControlBot:
 
         return "LOSS"
 
+    def _handle_future_win_goal_step(self, is_win: bool):
+        if not self.future_win_limit_enabled:
+            return
+        if is_win:
+            self.future_win_remaining = max(0, int(self.future_win_remaining) - 1)
+            self._save_bot_state()
+            log("FUT_WIN_GOAL", f"🎯 ربح صفقة مستقبلية -> المتبقي للهدف: {self.future_win_remaining}")
+            if self.future_win_remaining <= 0:
+                self.svc_enabled["FUTURE"] = False
+                self.future_pending_queue.clear()
+                self.refresh_mode_state()
+                self._save_bot_state()
+                log("FUT_WIN_GOAL_DONE", "✅ تم تحقيق حد الصفقات الرابحة للمستقبلية — إيقاف خدمة المستقبلية تلقائيًا.")
+                asyncio.create_task(self.send_admin(
+                    f"🎯 <b>تم تحقيق حد الصفقات الرابحة للمستقبلية بنجاح ✅</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🏆 تم الوصول إلى <b>0</b> صفقات متبقية، وتم <b>إيقاف خدمة المستقبلية</b> تلقائيًا.",
+                    self.build_main_keyboard()
+                ))
+        else:
+            self.future_win_remaining = int(self.future_win_remaining) + 3
+            self._save_bot_state()
+            log("FUT_WIN_GOAL", f"⚠️ خسارة صفقة مستقبلية -> تمت إضافة +3 صفقات، المتبقي الآن: {self.future_win_remaining}")
+            asyncio.create_task(self.send_admin(
+                f"⚠️ <b>خسارة صفقة مستقبلية — تمت إضافة +3 صفقات للهدف</b>\n"
+                f"📉 العدد المتبقي الآن لتحقيق الهدف: <b>{self.future_win_remaining}</b> صفقات رابحة."
+            ))
+
     async def precision_entry_watcher(self):
         while True:
             if not self.is_running or (not self.locked_candidates and not self.active_trades and not self.sig_pending_queue and not self.pulse_pending_signal and not self.future_pending_queue and not self.jocker_pending_queue):
@@ -5212,6 +5288,8 @@ class AboodControlBot:
                     # أ) حالة الربح (WIN)
                     if result == "WIN":
                         self.record_trade_outcome(sig_sym, is_win=True, attempt_num=attempt_num, trade_source=t_source)
+                        if t_source == "FUTURE":
+                            self._handle_future_win_goal_step(is_win=True)
                         win_msg = (
                             f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
                             f"┃ 🏛 <code>{sig_sym}</code>\n"
@@ -5296,6 +5374,8 @@ class AboodControlBot:
                             )
                         else:
                             self.record_trade_outcome(sig_sym, is_win=False, attempt_num=attempt_num, trade_source=t_source)
+                            if t_source == "FUTURE":
+                                self._handle_future_win_goal_step(is_win=False)
                             loss_msg = (
                                 f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
                                 f"┃ 🏛 <code>{sig_sym}</code>\n"
@@ -5404,6 +5484,11 @@ class AboodControlBot:
                     if sig_item in self.sig_pending_queue:
                         self.sig_pending_queue.remove(sig_item)
                     if not self.is_running or self.check_and_enforce_limits():
+                        break
+                    if self.future_win_limit_enabled and self.future_win_remaining <= 0:
+                        self.svc_enabled["FUTURE"] = False
+                        self.future_pending_queue.clear()
+                        self.refresh_mode_state()
                         break
                     if (now_utc - sig_item["entry_epoch_utc"]) > 3.0:
                         log("SIG_LATE", f"تجاهل إشارة متأخرة: {sig_item['asset']} (تأخر {now_utc - sig_item['entry_epoch_utc']:.2f}ث)")
