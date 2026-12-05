@@ -270,8 +270,7 @@ def parse_external_signal_message(text: str, now_utc3: datetime) -> dict | None:
 # ==========================================
 def extract_future_detailed_trades(text: str) -> list[dict]:
     """
-    يستخرج كل صفقة بالتفصيل (الزوج، الوقت، المدة، الاتجاه، والنتيجة ✔️ / ✔️✔️ / ❌)
-    من رسائل الإشارات المستقبلية المجمعة، مرتبة حسب الوقت.
+    يستخرج كل صفقة بالتفصيل مع نصها الأصلي المنظم وترتيبها حسب الوقت (الساعة:الدقيقة) لكل يوم في يومه.
     """
     if not text:
         return []
@@ -285,7 +284,7 @@ def extract_future_detailed_trades(text: str) -> list[dict]:
         r'(?:^|\n)\s*(#?[A-Z]{2,6}/?[A-Z]{2,6}(?:[\s\-_]*OTC)?)\s+'
         r'(\d{1,2}:\d{2})(?::\d{2})?\s+'
         r'(?:(\d{1,2})\s*M|M\s*(\d{1,2}))\s*\n?\s*'
-        r'(CALL|PUT)\b',
+        r'(CALL|PUT)\b([^\n]*)',
         re.IGNORECASE | re.MULTILINE
     )
     matches = list(pattern.finditer(u))
@@ -295,6 +294,7 @@ def extract_future_detailed_trades(text: str) -> list[dict]:
         tf_num = m.group(3) or m.group(4) or "1"
         tf_str = f"{tf_num}M"
         direction = m.group(5).upper().strip()
+        same_line_tail = (m.group(6) or "").strip()
 
         seg_from = m.end()
         seg_to = matches[i_m + 1].start() if (i_m + 1) < len(matches) else len(u)
@@ -303,23 +303,30 @@ def extract_future_detailed_trades(text: str) -> list[dict]:
         if footer_cut:
             block = block[:footer_cut.start()]
 
-        if re.search(r'(?:❌|✖|✗|\bLOSS\b)', block):
+        full_tail = (same_line_tail + " " + block).strip()
+
+        if re.search(r'(?:❌|✖|✗|\bLOSS\b)', full_tail):
             oc = "LOSS"
             badge = "❌ خسارة"
+            sym_res = "❌"
         else:
-            checks = re.findall(r'(?:✅|✔|☑|✓)', block)
+            checks = re.findall(r'(?:✅|✔|☑|✓)', full_tail)
             if len(checks) >= 2:
                 oc = "WIN_MTG"
                 badge = "✔️✔️ ربح (تدبيلة)"
+                sym_res = "✔️✔️"
             elif len(checks) == 1:
                 oc = "WIN_DIRECT"
                 badge = "✔️ ربح (مباشر)"
+                sym_res = "✔️"
             else:
                 oc = "PENDING"
                 badge = "⏳ بدون نتيجة"
+                sym_res = ""
 
         hh_mm = t_str.split(":")
         sort_mins = int(hh_mm[0]) * 60 + int(hh_mm[1])
+        raw_card = f"{pair} {t_str} {tf_str}\n{direction} {sym_res}".strip()
         trades.append({
             "pair": pair,
             "time": t_str,
@@ -327,7 +334,8 @@ def extract_future_detailed_trades(text: str) -> list[dict]:
             "tf": tf_str,
             "dir": direction,
             "outcome": oc,
-            "badge": badge
+            "badge": badge,
+            "raw_card": raw_card
         })
     return trades
 
@@ -2248,9 +2256,10 @@ class AboodControlBot:
     def _extract_jocker15m_msg_outcome(text: str) -> str | None:
         """
         يستخرج نتيجة صفقة Jocker15M (15 دقيقة) من رسائل قناة joker Trading 15M:
-        - "WIN": ✅ / ✔ / WIN
-        - "LOSS": ❌ / ✖ / LOSS
-        يتجاهل رسائل الإشارات الأولية التي لا تحتوي على نتيجة بعد أو الرسائل المثبتة.
+        - يتجاهل رسائل الإشارات الأولية التي لا تحتوي على نتيجة (مثل 15 minutos بدون نتيجة).
+        - يقرأ رسائل النتيجة أسفل الصفقة:
+          * LOSS إذا ظهرت كلمة LOSS أو ❌ أو ✖ أو ✗
+          * WIN إذا ظهرت ✅ أو ✔ أو ☑ أو ✓ أو WIN (مع عدم وجود LOSS)
         """
         if not text:
             return None
@@ -2258,14 +2267,15 @@ class AboodControlBot:
         if any(skip_k in u for skip_k in ("رسالة مثبتة", "اخوان كلشي", "الازرق", "ملاحظة")):
             return None
 
-        if "15 MINUTOS" in u and not re.search(r'(?:✅|❌|✔|✖|\bWIN\b|\bLOSS\b)', u):
+        if "15 MINUTOS" in u and not re.search(r'(?:✅|❌|✔|✖|✗|\bLOSS\b)', u):
             return None
 
-        if re.search(r'(?:❌|✖|✗|\bLOSS\b|خسارة)', u):
+        if re.search(r'(?:\bLOSS\b|❌|✖|✗|خسارة)', u):
             return "LOSS"
+
         if re.search(r'(?:✅|✔|☑|✓|\bWIN\b|ربح)', u):
-            if re.search(r'(?:EURUSD|\d{1,2}:\d{2}|➡|->)', u):
-                return "WIN"
+            return "WIN"
+
         return None
 
     async def analyze_jocker15m_channel_period(self, start_str: str, end_str: str) -> str:
@@ -2338,7 +2348,7 @@ class AboodControlBot:
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"📢 <b>القناة:</b> <code>{self.jocker_chat_id}</code>\n"
                 f"📅 <b>الفترة:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code> ⬅️ <code>{end_dt.strftime('%d/%m/%Y')}</code>\n"
-                f"ℹ️ لم يتم العثور على صفقات مكتملة ضمن هذه الفترة (تم فحص {scanned_msgs} رسالة)."
+                f"ℹ️ لم يتم العثور على نتائج صفقات ضمن هذه الفترة (تم فحص {scanned_msgs} رسالة)."
             )
 
         sorted_days = sorted(
@@ -2349,26 +2359,106 @@ class AboodControlBot:
         tot_w = sum(day_stats[d]["wins"] for d in sorted_days)
         tot_l = sum(day_stats[d]["losses"] for d in sorted_days)
         tot_all = tot_w + tot_l
-        win_pct = (tot_w / tot_all * 100.0) if tot_all > 0 else 0.0
 
         day_lines = [
-            f"• <code>{d_s}</code>: 🟢 ربح <b>{day_stats[d_s]['wins']}</b> | 🔴 خسارة <b>{day_stats[d_s]['losses']}</b>"
+            f"• <code>{d_s}</code>: 🟢 رابحة <b>{day_stats[d_s]['wins']}</b> | 🔴 خاسرة <b>{day_stats[d_s]['losses']}</b>"
             for d_s in sorted_days
         ]
 
         return (
-            f"🃏 <b>تقرير تحليل Jocker15M (15 دقيقة — يومي + إجمالي)</b>\n"
+            f"🃏 <b>إحصائيات Jocker15M (15 دقيقة)</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"📢 <b>القناة:</b> <code>{self.jocker_chat_id}</code>\n"
-            f"📅 <b>من:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code>  <b>إلى:</b> <code>{end_dt.strftime('%d/%m/%Y')}</code>\n"
+            f"📅 <b>الفترة:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code> ⬅️ <code>{end_dt.strftime('%d/%m/%Y')}</code>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"🗓️ <b>التفصيل اليومي:</b>\n" + "\n".join(day_lines) + "\n"
+            f"🗓️ <b>في كل يوم:</b>\n" + "\n".join(day_lines) + "\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"📈 <b>الإجمالي الكلي للفترة:</b>\n"
-            f"• إجمالي الصفقات: <b>{tot_all}</b> (نسبة النجاح: <b>{win_pct:.1f}%</b>)\n"
+            f"📈 <b>إجمالي الفترة:</b>\n"
             f"• 🟢 إجمالي الرابحة: <b>{tot_w}</b>\n"
-            f"• 🔴 إجمالي الخاسرة: <b>{tot_l}</b>"
+            f"• 🔴 إجمالي الخاسرة: <b>{tot_l}</b>\n"
+            f"• 📊 مجموع الصفقات: <b>{tot_all}</b>"
         )
+
+    def build_future_schedule_html_file_bytes(self) -> tuple[str, bytes]:
+        """
+        يولّد ملف HTML منسق وجميل ومرتب زمنيًا (كل يوم في يومه، ومرتب حسب التوقيت)
+        بنفس شكل رسائل القناة مع نتيجة كل إشارة.
+        """
+        filename = "future_signals_schedule.html"
+        if not self.last_future_analyzed_trades:
+            return filename, "<html><body><h3>لا توجد بيانات محللة</h3></body></html>".encode("utf-8")
+
+        by_day = {}
+        for t in self.last_future_analyzed_trades:
+            dk = t["date"]
+            by_day.setdefault(dk, []).append(t)
+
+        sorted_day_keys = sorted(by_day.keys(), key=lambda d_s: datetime.strptime(d_s, "%d/%m/%Y"))
+
+        sections_html = []
+        for dk in sorted_day_keys:
+            d_trades = sorted(by_day[dk], key=lambda x: x["sort_mins"])
+            w_cnt = sum(1 for x in d_trades if x["outcome"] in ("WIN_DIRECT", "WIN_MTG"))
+            l_cnt = sum(1 for x in d_trades if x["outcome"] == "LOSS")
+            cards_html = []
+            for idx_t, tr in enumerate(d_trades, start=1):
+                res_color = "#22c55e" if "WIN" in tr["outcome"] else "#ef4444"
+                card_txt = html.escape(tr["raw_card"]).replace("\n", "<br>")
+                cards_html.append(
+                    f'<div class="sig-card" style="border-right:4px solid {res_color};">'
+                    f'<div class="sig-top"><span class="idx">#{idx_t}</span><span class="badge" style="color:{res_color};">{html.escape(tr["badge"])}</span></div>'
+                    f'<div class="sig-body">{card_txt}</div>'
+                    f'</div>'
+                )
+            sections_html.append(
+                f'<section class="day-sec">'
+                f'<div class="day-hdr"><span>📅 {html.escape(dk)}</span><span>🟢 ربح: {w_cnt} | 🔴 خسارة: {l_cnt}</span></div>'
+                f'<div class="grid">{"".join(cards_html)}</div>'
+                f'</section>'
+            )
+
+        html_doc = f"""<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>جدول الإشارات المستقبلية المرتب</title>
+<style>
+  body {{ font-family: Tahoma, Arial, sans-serif; background:#0f172a; color:#f8fafc; margin:0; padding:20px; }}
+  .wrap {{ max-width:960px; margin:auto; }}
+  h1 {{ font-size:20px; margin-bottom:6px; color:#38bdf8; }}
+  .sub {{ color:#94a3b8; font-size:13px; margin-bottom:20px; }}
+  .day-sec {{ background:#1e293b; border-radius:10px; padding:14px; margin-bottom:18px; border:1px solid #334155; }}
+  .day-hdr {{ display:flex; justify-content:space-between; font-weight:bold; padding-bottom:10px; margin-bottom:12px; border-bottom:1px solid #334155; }}
+  .grid {{ display:grid; grid-template-columns:repeat(auto-fill, minmax(210px, 1fr)); gap:10px; }}
+  .sig-card {{ background:#0f172a; border-radius:8px; padding:10px; font-size:13px; }}
+  .sig-top {{ display:flex; justify-content:space-between; font-size:12px; margin-bottom:6px; font-weight:bold; }}
+  .idx {{ color:#94a3b8; }}
+  .sig-body {{ line-height:1.5; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🗓️ جدول الإشارات المستقبلية المرتبة بالوقت (كل يوم في يومه)</h1>
+  <div class="sub">الفترة: {html.escape(self.last_future_analyzed_range)} • إجمالي الإشارات: {len(self.last_future_analyzed_trades)}</div>
+  {"".join(sections_html)}
+</div>
+</body>
+</html>"""
+        return filename, html_doc.encode("utf-8")
+
+    async def send_admin_document(self, filename: str, content_bytes: bytes, caption: str):
+        if not self.http_session:
+            return
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
+        form = aiohttp.FormData()
+        form.add_field("chat_id", str(ADMIN_CHAT_ID))
+        form.add_field("caption", caption[:1024])
+        form.add_field("parse_mode", "HTML")
+        form.add_field("document", content_bytes, filename=filename, content_type="text/html; charset=utf-8")
+        try:
+            async with self.http_session.post(url, data=form, timeout=aiohttp.ClientTimeout(total=25.0)) as resp:
+                await resp.json()
+        except Exception as e:
+            log("TG_DOC_WARN", f"تعذر إرسال الملف: {e}")
 
     def build_limits_keyboard(self) -> dict:
         en_btn = (
@@ -3234,13 +3324,18 @@ class AboodControlBot:
                                 )
                             continue
                         elif data == "future_send_sorted_schedule":
+                            if not self.last_future_analyzed_trades:
+                                await self.send_admin("ℹ️ لا توجد إشارات محللة محفوظة بعد. اضغط أولاً على <b>«📊 تحليل فترة من القناة»</b>.", self.build_main_keyboard())
+                                continue
+                            fname, fbytes = self.build_future_schedule_html_file_bytes()
+                            await self.send_admin_document(
+                                fname,
+                                fbytes,
+                                f"📄 <b>ملف جدول الإشارات المستقبلية المرتب بالوقت</b>\n📅 الفترة: <code>{self.last_future_analyzed_range}</code>\n📌 كل يوم في يومه ومرتب حسب التوقيت مع نتيجة كل إشارة."
+                            )
                             chunks = self.format_sorted_future_schedule_chunks()
                             for ch_txt in chunks:
                                 await self.send_admin(ch_txt)
-                            if self.last_future_analyzed_trades and CHANNEL_ID and "ضع_" not in str(CHANNEL_ID):
-                                for ch_txt in chunks:
-                                    await self.send_channel(ch_txt)
-                                await self.send_admin("✅ تم إرسال الجدول المرتب بالوقت ونتائج الصفقات إلى الخاص وإلى القناة الخاصة.", self.build_main_keyboard())
                             continue
                         elif data == "jocker_analyze_period":
                             self.awaiting_input = "JOCKER_ANALYZE_START"
