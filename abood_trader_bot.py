@@ -268,6 +268,70 @@ def parse_external_signal_message(text: str, now_utc3: datetime) -> dict | None:
 # ==========================================
 # دوال حساب المؤشرات الفنية (بدون مكتبات خارجية)
 # ==========================================
+def extract_future_detailed_trades(text: str) -> list[dict]:
+    """
+    يستخرج كل صفقة بالتفصيل (الزوج، الوقت، المدة، الاتجاه، والنتيجة ✔️ / ✔️✔️ / ❌)
+    من رسائل الإشارات المستقبلية المجمعة، مرتبة حسب الوقت.
+    """
+    if not text:
+        return []
+    u = text.upper()
+    if any(skip_k in u for skip_k in ("فيديو تعليمي", "رسالة مثبتة", "لنفترض", "إعلان", "مسابقة")):
+        if not re.search(r'(?:CALL|PUT|WIN|LOSS|✅|❌|✔|✖|✓|✗)', u):
+            return []
+
+    trades = []
+    pattern = re.compile(
+        r'(?:^|\n)\s*(#?[A-Z]{2,6}/?[A-Z]{2,6}(?:[\s\-_]*OTC)?)\s+'
+        r'(\d{1,2}:\d{2})(?::\d{2})?\s+'
+        r'(?:(\d{1,2})\s*M|M\s*(\d{1,2}))\s*\n?\s*'
+        r'(CALL|PUT)\b',
+        re.IGNORECASE | re.MULTILINE
+    )
+    matches = list(pattern.finditer(u))
+    for i_m, m in enumerate(matches):
+        pair = m.group(1).upper().strip()
+        t_str = m.group(2).strip()
+        tf_num = m.group(3) or m.group(4) or "1"
+        tf_str = f"{tf_num}M"
+        direction = m.group(5).upper().strip()
+
+        seg_from = m.end()
+        seg_to = matches[i_m + 1].start() if (i_m + 1) < len(matches) else len(u)
+        block = u[seg_from:seg_to]
+        footer_cut = re.search(r'(?:توقيت\s*المنص|انتباه\s*زمن)', block)
+        if footer_cut:
+            block = block[:footer_cut.start()]
+
+        if re.search(r'(?:❌|✖|✗|\bLOSS\b)', block):
+            oc = "LOSS"
+            badge = "❌ خسارة"
+        else:
+            checks = re.findall(r'(?:✅|✔|☑|✓)', block)
+            if len(checks) >= 2:
+                oc = "WIN_MTG"
+                badge = "✔️✔️ ربح (تدبيلة)"
+            elif len(checks) == 1:
+                oc = "WIN_DIRECT"
+                badge = "✔️ ربح (مباشر)"
+            else:
+                oc = "PENDING"
+                badge = "⏳ بدون نتيجة"
+
+        hh_mm = t_str.split(":")
+        sort_mins = int(hh_mm[0]) * 60 + int(hh_mm[1])
+        trades.append({
+            "pair": pair,
+            "time": t_str,
+            "sort_mins": sort_mins,
+            "tf": tf_str,
+            "dir": direction,
+            "outcome": oc,
+            "badge": badge
+        })
+    return trades
+
+
 def extract_future_outcomes_list(text: str) -> list[str]:
     """
     يستخرج نتائج الصفقات بدقة عالية من رسائل الإشارات المستقبلية المجمعة أو الفردية:
@@ -535,6 +599,10 @@ class AboodControlBot:
         self.future_range_end_str = "05/12/2026"
         self.future_auto_watch_enabled = True
         self.future_last_auto_digest_date = ""
+        self.last_future_analyzed_trades = []
+        self.last_future_analyzed_range = ""
+        self.jocker_range_start_str = "01/11/2026"
+        self.jocker_range_end_str = "05/12/2026"
 
         # التشغيل المتعدد للخدمات (CHESS / SIGNALS / PULSE / FUTURE / JOCKER15M)
         self.selected_service_view = "CHESS"
@@ -1743,6 +1811,9 @@ class AboodControlBot:
                 [
                     {"text": "📢 ضبط قناة Jocker15M", "callback_data": "set_jocker_chat"},
                     {"text": f"📋 المجدولة ({len(self.jocker_pending_queue)})", "callback_data": "jocker_view_queue"}
+                ],
+                [
+                    {"text": "📊 تحليل فترة Jocker15M", "callback_data": "jocker_analyze_period"}
                 ]
             ]
         elif cur_view == "FUTURE":
@@ -1762,6 +1833,9 @@ class AboodControlBot:
                 ],
                 [
                     {"text": "📊 تحليل فترة من القناة", "callback_data": "future_analyze_period"},
+                    {"text": "📅 إرسال الجدول المرتب بالوقت", "callback_data": "future_send_sorted_schedule"}
+                ],
+                [
                     {"text": "🗑️ مسح الجدول المجدول", "callback_data": "future_clear_queue"}
                 ]
             ]
@@ -2018,6 +2092,7 @@ class AboodControlBot:
 
         client = None
         day_stats = {}  # "DD/MM/YYYY" -> {"direct": int, "mtg": int, "loss": int}
+        detailed_list = []
         scanned_msgs = 0
         matched_three_msgs = 0
 
@@ -2052,18 +2127,30 @@ class AboodControlBot:
                     continue
 
                 matched_three_msgs += 1
-                found_outcomes = extract_future_outcomes_list(txt)
-                if found_outcomes:
-                    d_key = msg_dt_utc3.strftime("%d/%m/%Y")
+                d_key = msg_dt_utc3.strftime("%d/%m/%Y")
+                items = extract_future_detailed_trades(txt)
+                if items:
                     if d_key not in day_stats:
                         day_stats[d_key] = {"direct": 0, "mtg": 0, "loss": 0}
-                    for oc in found_outcomes:
+                    for it in items:
+                        oc = it["outcome"]
                         if oc == "WIN_DIRECT":
                             day_stats[d_key]["direct"] += 1
                         elif oc == "WIN_MTG":
                             day_stats[d_key]["mtg"] += 1
                         elif oc == "LOSS":
                             day_stats[d_key]["loss"] += 1
+                        if oc in ("WIN_DIRECT", "WIN_MTG", "LOSS"):
+                            detailed_list.append({
+                                "date": d_key,
+                                "pair": it["pair"],
+                                "time": it["time"],
+                                "sort_mins": it["sort_mins"],
+                                "tf": it["tf"],
+                                "dir": it["dir"],
+                                "outcome": oc,
+                                "badge": it["badge"]
+                            })
         except Exception as e:
             return f"⚠️ تعذر قراءة سجل القناة (<code>{self.future_channel_id}</code>): <code>{html.escape(str(e))}</code>"
         finally:
@@ -2072,6 +2159,10 @@ class AboodControlBot:
                     await client.disconnect()
                 except Exception:
                     pass
+
+        detailed_list.sort(key=lambda x: (x["sort_mins"], datetime.strptime(x["date"], "%d/%m/%Y")))
+        self.last_future_analyzed_trades = detailed_list
+        self.last_future_analyzed_range = f"{start_dt.strftime('%d/%m/%Y')} إلى {end_dt.strftime('%d/%m/%Y')}"
 
         if not day_stats:
             return (
@@ -2117,7 +2208,166 @@ class AboodControlBot:
             f"📈 <b>الإجمالي الكلي للفترة:</b>\n"
             f"• إجمالي الصفقات المحسوبة: <b>{total_all}</b> (نسبة النجاح: <b>{win_pct:.1f}%</b>)\n"
             f"• 🟢 إجمالي الرابحة: <b>{tot_wins}</b> (صح واحد ✔️: <b>{tot_direct}</b> | صحين ✔️✔️: <b>{tot_mtg}</b>)\n"
-            f"• 🔴 إجمالي الخاسرة (❌): <b>{tot_loss}</b>"
+            f"• 🔴 إجمالي الخاسرة (❌): <b>{tot_loss}</b>\n\n"
+            f"💡 <i>تم حفظ <code>{len(detailed_list)}</code> صفقة مرتبة زمنيًا؛ اضغط <b>«📅 إرسال الجدول المرتب بالوقت»</b> لعرضها وإرسالها مجدولة بالنتيجة.</i>"
+        )
+
+    def format_sorted_future_schedule_chunks(self) -> list[str]:
+        """
+        يرتّب الإشارات المستخرجة من الفترة حسب الوقت (من 00:00 إلى 23:59)
+        ويضع بجانب كل إشارة نتيجتها (ربح مباشر / ربح تدبيلة / خسارة) في شكل جدول منسق.
+        """
+        if not self.last_future_analyzed_trades:
+            return ["ℹ️ لا توجد إشارات محللة محفوظة بعد. اضغط أولاً على <b>«📊 تحليل فترة من القناة»</b>."]
+
+        header = (
+            f"📅 <b>جدول الإشارات المستقبلية المرتبة حسب الوقت</b>\n"
+            f"🗓️ <b>الفترة:</b> <code>{self.last_future_analyzed_range}</code> | <b>العدد:</b> <code>{len(self.last_future_analyzed_trades)}</code> إشارة\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+        )
+        lines = []
+        for idx, t in enumerate(self.last_future_analyzed_trades, start=1):
+            d_icon = "🟢" if t["dir"] == "CALL" else "🔴"
+            lines.append(
+                f"{idx}. ⏰ <code>{t['time']}</code> | <b>{t['pair']}</b> ({t['tf']}) | {d_icon} {t['dir']} ⬅️ <b>{t['badge']}</b> <i>[{t['date']}]</i>"
+            )
+
+        chunks = []
+        cur_txt = header
+        for ln in lines:
+            if len(cur_txt) + len(ln) + 2 > 3800:
+                chunks.append(cur_txt)
+                cur_txt = ln + "\n"
+            else:
+                cur_txt += ln + "\n"
+        if cur_txt.strip():
+            chunks.append(cur_txt)
+        return chunks
+
+    @staticmethod
+    def _extract_jocker15m_msg_outcome(text: str) -> str | None:
+        """
+        يستخرج نتيجة صفقة Jocker15M (15 دقيقة) من رسائل قناة joker Trading 15M:
+        - "WIN": ✅ / ✔ / WIN
+        - "LOSS": ❌ / ✖ / LOSS
+        يتجاهل رسائل الإشارات الأولية التي لا تحتوي على نتيجة بعد أو الرسائل المثبتة.
+        """
+        if not text:
+            return None
+        u = text.upper()
+        if any(skip_k in u for skip_k in ("رسالة مثبتة", "اخوان كلشي", "الازرق", "ملاحظة")):
+            return None
+
+        if "15 MINUTOS" in u and not re.search(r'(?:✅|❌|✔|✖|\bWIN\b|\bLOSS\b)', u):
+            return None
+
+        if re.search(r'(?:❌|✖|✗|\bLOSS\b|خسارة)', u):
+            return "LOSS"
+        if re.search(r'(?:✅|✔|☑|✓|\bWIN\b|ربح)', u):
+            if re.search(r'(?:EURUSD|\d{1,2}:\d{2}|➡|->)', u):
+                return "WIN"
+        return None
+
+    async def analyze_jocker15m_channel_period(self, start_str: str, end_str: str) -> str:
+        start_dt = self._parse_dmy_date(start_str)
+        end_dt = self._parse_dmy_date(end_str)
+        if not start_dt or not end_dt:
+            return "⚠️ صيغة التاريخ غير صحيحة. استخدم الصيغة: <code>1/11/2026</code> إلى <code>5/12/2026</code>"
+
+        if start_dt > end_dt:
+            start_dt, end_dt = end_dt, start_dt
+
+        start_bound = start_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_bound = end_dt.replace(hour=23, minute=59, second=59, microsecond=0)
+
+        if not TELETHON_AVAILABLE or not (TG_API_ID and TG_API_HASH and TG_SESSION_STRING):
+            return (
+                "⚠️ <b>تحليل سجل قناة Jocker15M يتطلب ربط حساب Telethon</b> "
+                "(<code>TG_API_ID</code> / <code>TG_API_HASH</code> / <code>TG_SESSION_STRING</code>)."
+            )
+
+        client = None
+        day_stats = {}  # "DD/MM/YYYY" -> {"wins": int, "losses": int}
+        scanned_msgs = 0
+
+        try:
+            client = TelegramClient(StringSession(TG_SESSION_STRING), int(TG_API_ID), TG_API_HASH)
+            await client.connect()
+            if not await client.is_user_authorized():
+                return "❌ جلسة Telethon غير مصرح بها لقراءة القناة."
+
+            raw_cid = self.jocker_chat_id.strip()
+            if raw_cid.lstrip("-").isdigit():
+                clean_num = raw_cid.replace("-100", "").lstrip("-")
+                entity = int(f"-100{clean_num}")
+            else:
+                entity = raw_cid.lstrip("@")
+
+            async for msg in client.iter_messages(entity, limit=8000):
+                if not msg or not msg.date:
+                    continue
+                msg_dt_utc3 = msg.date.astimezone(TZ_UTC3)
+                if msg_dt_utc3 < start_bound:
+                    break
+                if msg_dt_utc3 > end_bound:
+                    continue
+
+                scanned_msgs += 1
+                txt = (msg.raw_text or "").strip()
+                oc = self._extract_jocker15m_msg_outcome(txt)
+                if oc in ("WIN", "LOSS"):
+                    d_key = msg_dt_utc3.strftime("%d/%m/%Y")
+                    if d_key not in day_stats:
+                        day_stats[d_key] = {"wins": 0, "losses": 0}
+                    if oc == "WIN":
+                        day_stats[d_key]["wins"] += 1
+                    else:
+                        day_stats[d_key]["losses"] += 1
+        except Exception as e:
+            return f"⚠️ تعذر قراءة سجل قناة Jocker15M (<code>{self.jocker_chat_id}</code>): <code>{html.escape(str(e))}</code>"
+        finally:
+            if client:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+
+        if not day_stats:
+            return (
+                f"📊 <b>تحليل قناة Jocker15M (15 دقيقة)</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"📢 <b>القناة:</b> <code>{self.jocker_chat_id}</code>\n"
+                f"📅 <b>الفترة:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code> ⬅️ <code>{end_dt.strftime('%d/%m/%Y')}</code>\n"
+                f"ℹ️ لم يتم العثور على صفقات مكتملة ضمن هذه الفترة (تم فحص {scanned_msgs} رسالة)."
+            )
+
+        sorted_days = sorted(
+            day_stats.keys(),
+            key=lambda d_s: datetime.strptime(d_s, "%d/%m/%Y")
+        )
+
+        tot_w = sum(day_stats[d]["wins"] for d in sorted_days)
+        tot_l = sum(day_stats[d]["losses"] for d in sorted_days)
+        tot_all = tot_w + tot_l
+        win_pct = (tot_w / tot_all * 100.0) if tot_all > 0 else 0.0
+
+        day_lines = [
+            f"• <code>{d_s}</code>: 🟢 ربح <b>{day_stats[d_s]['wins']}</b> | 🔴 خسارة <b>{day_stats[d_s]['losses']}</b>"
+            for d_s in sorted_days
+        ]
+
+        return (
+            f"🃏 <b>تقرير تحليل Jocker15M (15 دقيقة — يومي + إجمالي)</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"📢 <b>القناة:</b> <code>{self.jocker_chat_id}</code>\n"
+            f"📅 <b>من:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code>  <b>إلى:</b> <code>{end_dt.strftime('%d/%m/%Y')}</code>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🗓️ <b>التفصيل اليومي:</b>\n" + "\n".join(day_lines) + "\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"📈 <b>الإجمالي الكلي للفترة:</b>\n"
+            f"• إجمالي الصفقات: <b>{tot_all}</b> (نسبة النجاح: <b>{win_pct:.1f}%</b>)\n"
+            f"• 🟢 إجمالي الرابحة: <b>{tot_w}</b>\n"
+            f"• 🔴 إجمالي الخاسرة: <b>{tot_l}</b>"
         )
 
     def build_limits_keyboard(self) -> dict:
@@ -2983,6 +3233,23 @@ class AboodControlBot:
                                     self.build_main_keyboard()
                                 )
                             continue
+                        elif data == "future_send_sorted_schedule":
+                            chunks = self.format_sorted_future_schedule_chunks()
+                            for ch_txt in chunks:
+                                await self.send_admin(ch_txt)
+                            if self.last_future_analyzed_trades and CHANNEL_ID and "ضع_" not in str(CHANNEL_ID):
+                                for ch_txt in chunks:
+                                    await self.send_channel(ch_txt)
+                                await self.send_admin("✅ تم إرسال الجدول المرتب بالوقت ونتائج الصفقات إلى الخاص وإلى القناة الخاصة.", self.build_main_keyboard())
+                            continue
+                        elif data == "jocker_analyze_period":
+                            self.awaiting_input = "JOCKER_ANALYZE_START"
+                            await self.send_admin(
+                                f"🃏 <b>تحليل صفقات قناة Jocker15M (15 دقيقة)</b>\n"
+                                f"📢 القناة: <code>{self.jocker_chat_id}</code>\n"
+                                f"📅 أرسل الآن <b>تاريخ البداية</b> (مثال: <code>1/11/2026</code>):"
+                            )
+                            continue
                         elif data == "future_analyze_period":
                             self.awaiting_input = "FUTURE_ANALYZE_START"
                             await self.send_admin(
@@ -3640,7 +3907,28 @@ class AboodControlBot:
                             continue
 
                         # معالجة مدخلات إعدادات قناة الإشارات
-                        if self.awaiting_input == "FUTURE_ANALYZE_START":
+                        if self.awaiting_input == "JOCKER_ANALYZE_START":
+                            if self._parse_dmy_date(text):
+                                self.jocker_range_start_str = text.strip()
+                                self.awaiting_input = "JOCKER_ANALYZE_END"
+                                await self.send_admin(
+                                    f"✅ تاريخ البداية: <code>{self.jocker_range_start_str}</code>\n"
+                                    f"📅 أرسل الآن <b>تاريخ النهاية</b> (مثال: <code>5/12/2026</code>):"
+                                )
+                            else:
+                                await self.send_admin("⚠️ صيغة التاريخ غير صحيحة. أرسل مثل: <code>1/11/2026</code>")
+                            continue
+                        elif self.awaiting_input == "JOCKER_ANALYZE_END":
+                            if self._parse_dmy_date(text):
+                                self.jocker_range_end_str = text.strip()
+                                self.awaiting_input = None
+                                await self.send_admin("⏳ جاري فحص سجل قناة Jocker15M وحساب الربح والخسارة اليومي والإجمالي...")
+                                j_rep = await self.analyze_jocker15m_channel_period(self.jocker_range_start_str, self.jocker_range_end_str)
+                                await self.send_admin(j_rep, self.build_main_keyboard())
+                            else:
+                                await self.send_admin("⚠️ صيغة التاريخ غير صحيحة. أرسل مثل: <code>5/12/2026</code>")
+                            continue
+                        elif self.awaiting_input == "FUTURE_ANALYZE_START":
                             if self._parse_dmy_date(text):
                                 self.future_range_start_str = text.strip()
                                 self.awaiting_input = "FUTURE_ANALYZE_END"
