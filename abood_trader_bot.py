@@ -2255,30 +2255,34 @@ class AboodControlBot:
     @staticmethod
     def _parse_jocker_outcome_details(text: str, msg_dt_utc3: datetime) -> dict | None:
         """
-        يحلل رسالة النتيجة في قناة Jocker15M بدقة:
-        - يتجاهل رسائل الإشارات الأولية (التي تحتوي على 15 minutos ولا تحتوي على نتيجة).
-        - يقرأ نوع النتيجة:
-          * "LOSS": إذا ظهرت كلمة LOSS أو ❌ أو ✖ أو ✗ أو صيغة loss✅2G (تُعتمد خسارة فورًا).
-          * "WIN_MTG1": إذا ظهرت ✅1G / 1G مع علامة صح أو تأخر وصول النتيجة ~30 دقيقة من وقت الصفقة.
-          * "WIN_DIRECT": إذا ظهرت ✅ / ✔ / WIN بدون 1G/2G/LOSS.
+        يحلل سطر النتيجة الفعلي في قناة Jocker15M (يتجاهل بطاقات الإشارة والأسطر التراكمية Win:/Loss:/Esse par:):
+        - أمثلة رسائل النتيجة:
+          * ✅1G -> EURUSD 01:15 ⬆️  (ربح بتدبيلة 1G)
+          * ✅ -> EURUSD 17:45 ⬆️     (ربح مباشر)
+          * loss✅2G -> EURUSD 14:30 ⬆️ أو loss -> EURUSD 03:30 ⬆️ (خسارة)
         """
         if not text:
             return None
-        u = text.upper()
-        if any(skip_k in u for skip_k in ("رسالة مثبتة", "اخوان كلشي", "الازرق", "ملاحظة")):
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        target_line = ""
+        for ln in lines:
+            u_ln = ln.upper()
+            if "15 MINUTOS" in u_ln or "ESSE PAR" in u_ln or "WIN:" in u_ln or "LOSS:" in u_ln:
+                continue
+            if ("→" in ln or "->" in ln or "➡" in ln) and re.search(r'(?:✅|✔|☑|✓|\bLOSS\b|❌)', u_ln):
+                target_line = u_ln
+                break
+
+        if not target_line:
             return None
 
-        if "15 MINUTOS" in u and not re.search(r'(?:✅|❌|✔|✖|✗|\bLOSS\b)', u):
-            return None
-
-        if not re.search(r'(?:✅|❌|✔|✖|✗|\bLOSS\b|\bWIN\b)', u):
-            return None
-
-        tm = re.search(r'(?<!\d)(\d{1,2}):(\d{2})(?::(\d{2}))?(?!\d)', u)
+        tm = re.search(r'(?<!\d)(\d{1,2}):(\d{2})(?::(\d{2}))?(?!\d)', target_line)
+        sig_key = ""
         elapsed_mins = None
         if tm:
             sh, sm = int(tm.group(1)), int(tm.group(2))
             if 0 <= sh <= 23 and 0 <= sm <= 59:
+                sig_key = f"{sh:02d}:{sm:02d}"
                 sig_dt = msg_dt_utc3.replace(hour=sh, minute=sm, second=0, microsecond=0)
                 diff_sec = (msg_dt_utc3 - sig_dt).total_seconds()
                 if diff_sec < -43200:
@@ -2287,17 +2291,16 @@ class AboodControlBot:
                     diff_sec -= 86400
                 elapsed_mins = diff_sec / 60.0
 
-        if re.search(r'(?:\bLOSS\b|❌|✖|✗|خسارة)', u):
-            return {"kind": "LOSS", "elapsed_mins": elapsed_mins}
+        if target_line.startswith("LOSS") or re.search(r'(?:❌|✖|✗|\bLOSS\b)', target_line):
+            return {"kind": "LOSS", "sig_key": sig_key, "elapsed_mins": elapsed_mins}
 
-        has_1g_tag = bool(re.search(r'\b1G\b', u))
-        if has_1g_tag:
-            return {"kind": "WIN_MTG1", "elapsed_mins": elapsed_mins}
+        if re.search(r'\b1G\b', target_line) or (elapsed_mins is not None and 24.0 <= elapsed_mins <= 36.0):
+            return {"kind": "WIN_MTG1", "sig_key": sig_key, "elapsed_mins": elapsed_mins}
 
-        if elapsed_mins is not None and 24.0 <= elapsed_mins <= 36.0:
-            return {"kind": "WIN_MTG1", "elapsed_mins": elapsed_mins}
+        if re.search(r'(?:✅|✔|☑|✓|\bWIN\b)', target_line):
+            return {"kind": "WIN_DIRECT", "sig_key": sig_key, "elapsed_mins": elapsed_mins}
 
-        return {"kind": "WIN_DIRECT", "elapsed_mins": elapsed_mins}
+        return None
 
     async def analyze_jocker15m_channel_period(self, start_str: str, end_str: str) -> str:
         start_dt = self._parse_dmy_date(start_str)
@@ -2318,7 +2321,7 @@ class AboodControlBot:
             )
 
         client = None
-        day_stats = {}  # "DD/MM/YYYY" -> {"direct": int, "mtg1": int, "loss": int}
+        day_stats = {}  # "DD/MM/YYYY" -> {"direct": int, "mtg1": int, "loss": int, "seen_keys": set()}
         scanned_msgs = 0
 
         try:
@@ -2348,8 +2351,13 @@ class AboodControlBot:
                 parsed_oc = self._parse_jocker_outcome_details(txt, msg_dt_utc3)
                 if parsed_oc:
                     d_key = msg_dt_utc3.strftime("%d/%m/%Y")
+                    s_key = parsed_oc.get("sig_key") or f"msg_{msg.id}"
                     if d_key not in day_stats:
-                        day_stats[d_key] = {"direct": 0, "mtg1": 0, "loss": 0}
+                        day_stats[d_key] = {"direct": 0, "mtg1": 0, "loss": 0, "seen_keys": set()}
+                    if s_key in day_stats[d_key]["seen_keys"]:
+                        continue
+                    day_stats[d_key]["seen_keys"].add(s_key)
+
                     k_type = parsed_oc["kind"]
                     if k_type == "WIN_DIRECT":
                         day_stats[d_key]["direct"] += 1
@@ -3371,17 +3379,12 @@ class AboodControlBot:
                             if not self.last_future_analyzed_trades:
                                 await self.send_admin("ℹ️ لا توجد إشارات محللة محفوظة بعد. اضغط أولاً على <b>«📊 تحليل فترة من القناة»</b>.", self.build_main_keyboard())
                                 continue
-                            fname, fbytes = self.build_future_schedule_html_file_bytes()
-                            sent_ok = await self.send_admin_document(
-                                fname,
-                                fbytes,
-                                f"📄 <b>ملف جدول الإشارات المستقبلية المرتب بالوقت</b>\n📅 الفترة: <code>{self.last_future_analyzed_range}</code>\n📌 كل يوم في يومه ومرتب حسب التوقيت مع نتيجة كل إشارة."
-                            )
-                            if not sent_ok:
-                                await self.send_admin("⚠️ تعذر إرسال الملف المرفق مباشرة، سيتم إرسال الجدول المرتب نصيًا:")
                             chunks = self.format_sorted_future_schedule_chunks()
                             for ch_txt in chunks:
                                 await self.send_admin(ch_txt)
+                                if CHANNEL_ID and "ضع_" not in str(CHANNEL_ID):
+                                    await self.send_channel(ch_txt)
+                            await self.send_admin("✅ تم إرسال الإشارات المجدولة المرتبة بالوقت إلى جروب/قناة الشطرنج والخاص.", self.build_main_keyboard())
                             continue
                         elif data == "jocker_analyze_period":
                             self.awaiting_input = "JOCKER_ANALYZE_START"
@@ -4085,9 +4088,15 @@ class AboodControlBot:
                                 self.future_range_end_str = text.strip()
                                 self._save_bot_state()
                                 self.awaiting_input = None
-                                await self.send_admin("⏳ جاري فحص رسائل القناة وفرز الصفقات والنتائج وتجاهل غير المتعلق بها...")
+                                await self.send_admin("⏳ جاري فحص رسائل القناة وفرز الصفقات والنتائج وإرسالها مجدولة حسب الوقت...")
                                 rep_txt = await self.analyze_future_channel_period(self.future_range_start_str, self.future_range_end_str)
                                 await self.send_admin(rep_txt, self.build_main_keyboard())
+                                if self.last_future_analyzed_trades:
+                                    chunks = self.format_sorted_future_schedule_chunks()
+                                    for ch_txt in chunks:
+                                        await self.send_admin(ch_txt)
+                                        if CHANNEL_ID and "ضع_" not in str(CHANNEL_ID):
+                                            await self.send_channel(ch_txt)
                             else:
                                 await self.send_admin("⚠️ صيغة التاريخ غير صحيحة. أرسل مثل: <code>5/12/2026</code>")
                             continue
