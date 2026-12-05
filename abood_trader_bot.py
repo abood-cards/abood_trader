@@ -1938,7 +1938,7 @@ class AboodControlBot:
             )
 
         client = None
-        day_stats = {}
+        day_stats = {}  # "DD/MM/YYYY" -> {"direct": int, "mtg": int, "loss": int}
         scanned_msgs = 0
 
         try:
@@ -1954,7 +1954,7 @@ class AboodControlBot:
             else:
                 entity = raw_cid.lstrip("@")
 
-            async for msg in client.iter_messages(entity, limit=2500):
+            async for msg in client.iter_messages(entity, limit=3500):
                 if not msg or not msg.date:
                     continue
                 msg_dt_utc3 = msg.date.astimezone(TZ_UTC3)
@@ -1965,15 +1965,18 @@ class AboodControlBot:
 
                 scanned_msgs += 1
                 txt = (msg.raw_text or "").strip()
-                outcome = self._classify_future_msg_outcome(txt)
-                if outcome in ("WIN", "LOSS"):
+                found_outcomes = self._extract_future_outcomes_from_msg(txt)
+                if found_outcomes:
                     d_key = msg_dt_utc3.strftime("%d/%m/%Y")
                     if d_key not in day_stats:
-                        day_stats[d_key] = {"wins": 0, "losses": 0}
-                    if outcome == "WIN":
-                        day_stats[d_key]["wins"] += 1
-                    else:
-                        day_stats[d_key]["losses"] += 1
+                        day_stats[d_key] = {"direct": 0, "mtg": 0, "loss": 0}
+                    for oc in found_outcomes:
+                        if oc == "WIN_DIRECT":
+                            day_stats[d_key]["direct"] += 1
+                        elif oc == "WIN_MTG":
+                            day_stats[d_key]["mtg"] += 1
+                        elif oc == "LOSS":
+                            day_stats[d_key]["loss"] += 1
         except Exception as e:
             return f"⚠️ تعذر قراءة سجل القناة (<code>{self.future_channel_id}</code>): <code>{html.escape(str(e))}</code>"
         finally:
@@ -1989,7 +1992,7 @@ class AboodControlBot:
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"📢 <b>القناة:</b> <code>{self.future_channel_id}</code>\n"
                 f"📅 <b>الفترة:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code> ⬅️ <code>{end_dt.strftime('%d/%m/%Y')}</code>\n"
-                f"ℹ️ لم يتم العثور على صفقات رابحة أو خاسرة ضمن هذه الفترة (تم فحص {scanned_msgs} رسالة وتجاهل غير المرتبط منها)."
+                f"ℹ️ لم يتم العثور على صفقات ضمن هذه الفترة (تم فحص {scanned_msgs} رسالة وتجاهل غير المرتبط منها)."
             )
 
         sorted_days = sorted(
@@ -1997,16 +2000,22 @@ class AboodControlBot:
             key=lambda d_s: datetime.strptime(d_s, "%d/%m/%Y")
         )
 
-        total_w = sum(day_stats[d]["wins"] for d in sorted_days)
-        total_l = sum(day_stats[d]["losses"] for d in sorted_days)
-        total_all = total_w + total_l
-        win_pct = (total_w / total_all * 100.0) if total_all > 0 else 0.0
+        tot_direct = sum(day_stats[d]["direct"] for d in sorted_days)
+        tot_mtg = sum(day_stats[d]["mtg"] for d in sorted_days)
+        tot_wins = tot_direct + tot_mtg
+        tot_loss = sum(day_stats[d]["loss"] for d in sorted_days)
+        total_all = tot_wins + tot_loss
+        win_pct = (tot_wins / total_all * 100.0) if total_all > 0 else 0.0
 
         day_lines = []
         for d_s in sorted_days:
-            dw = day_stats[d_s]["wins"]
-            dl = day_stats[d_s]["losses"]
-            day_lines.append(f"• <code>{d_s}</code>: 🟢 ربح <b>{dw}</b> | 🔴 خسارة <b>{dl}</b>")
+            dd = day_stats[d_s]["direct"]
+            dm = day_stats[d_s]["mtg"]
+            dw = dd + dm
+            dl = day_stats[d_s]["loss"]
+            day_lines.append(
+                f"• <code>{d_s}</code>: 🟢 ربح <b>{dw}</b> (مباشر: <b>{dd}</b> | تدبيلة: <b>{dm}</b>) | 🔴 خسارة <b>{dl}</b>"
+            )
 
         return (
             f"📊 <b>تقرير تحليل الإشارات المستقبلية (يومي + إجمالي)</b>\n"
@@ -2018,8 +2027,8 @@ class AboodControlBot:
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"📈 <b>الإجمالي الكلي للفترة:</b>\n"
             f"• إجمالي الصفقات المحسوبة: <b>{total_all}</b> (نسبة النجاح: <b>{win_pct:.1f}%</b>)\n"
-            f"• 🟢 إجمالي الرابحة: <b>{total_w}</b>\n"
-            f"• 🔴 إجمالي الخاسرة: <b>{total_l}</b>"
+            f"• 🟢 إجمالي الرابحة: <b>{tot_wins}</b> (صح واحد ✅: <b>{tot_direct}</b> | صحين ✅✅: <b>{tot_mtg}</b>)\n"
+            f"• 🔴 إجمالي الخاسرة (❌): <b>{tot_loss}</b>"
         )
 
     def build_limits_keyboard(self) -> dict:
