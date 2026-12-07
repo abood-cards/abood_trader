@@ -492,7 +492,7 @@ def parse_jocker15m_signal(text: str, now_utc3: datetime) -> dict | None:
     base_code = re.sub(r'_?OTC$', '', clean_p) or "EURUSD"
 
     target_dt = now_utc3.replace(hour=hh, minute=mm, second=ss, microsecond=0)
-    if (now_utc3 - target_dt).total_seconds() > 43200:
+    if (now_utc3 - target_dt).total_seconds() > 50400:
         target_dt += timedelta(days=1)
 
     return {
@@ -707,6 +707,12 @@ class AboodControlBot:
             "FUTURE": 80,
             "JOCKER15M": 80,
             "EXPLOITS": 85,
+        }
+        self.svc_channel_names = {
+            "SIGNALS": os.getenv("SIGNALS_CHANNEL_NAME", "Pocket option signals").strip(),
+            "FUTURE": os.getenv("FUTURE_CHANNEL_NAME", "قناة المستقبلية").strip(),
+            "JOCKER15M": os.getenv("JOCKER15M_CHANNEL_NAME", "joker Trading 15M").strip(),
+            "EXPLOITS": os.getenv("EXPLOITS_CHANNEL_NAME", "Joker Trading VIP").strip(),
         }
 
         # إعدادات خدمة Jocker15M (مدة ثابتة 15M، زوج EURUSD، تدبيلة واحدة افتراضيًا)
@@ -956,6 +962,12 @@ class AboodControlBot:
                 self.jocker_entry_delay = float(st.get("jocker_entry_delay", 0.25))
                 if st.get("jocker_chat_id"):
                     self.jocker_chat_id = str(st["jocker_chat_id"]).strip()
+                if st.get("exploit_chat_id"):
+                    self.exploit_chat_id = str(st["exploit_chat_id"]).strip()
+                if isinstance(st.get("svc_channel_names"), dict):
+                    for k, v in st["svc_channel_names"].items():
+                        if k in self.svc_channel_names and str(v).strip():
+                            self.svc_channel_names[k] = str(v).strip()
                 if st.get("jocker_stats_date") == today_str:
                     self.jocker_stats_date = today_str
                     self.jocker_daily_records = list(st.get("jocker_daily_records", []))
@@ -1024,6 +1036,8 @@ class AboodControlBot:
                     "jocker_mtg_multiplier": self.jocker_mtg_multiplier,
                     "jocker_entry_delay": self.jocker_entry_delay,
                     "jocker_chat_id": self.jocker_chat_id,
+                    "exploit_chat_id": self.exploit_chat_id,
+                    "svc_channel_names": self.svc_channel_names,
                     "jocker_stats_date": self.jocker_stats_date,
                     "jocker_daily_records": self.jocker_daily_records,
                     "jocker_total_turnover": self.jocker_total_turnover,
@@ -2319,7 +2333,7 @@ class AboodControlBot:
             return (
                 f"📊 <b>تحليل الإشارات المستقبلية (الرسائل الثلاث • أيام السوق المفتوح)</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"📢 <b>القناة:</b> <code>{self.future_channel_id}</code>\n"
+                f"📢 <b>القناة:</b> <b>{html.escape(self.svc_channel_names.get('FUTURE', self.future_channel_id))}</b> (<code>{self.future_channel_id}</code>)\n"
                 f"📅 <b>الفترة:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code> ⬅️ <code>{end_dt.strftime('%d/%m/%Y')}</code>\n"
                 f"ℹ️ لم يتم العثور على نتائج للرسائل الثلاث في أيام السوق الحقيقي المفتوح ضمن هذه الفترة "
                 f"(تم فحص {scanned_msgs} رسالة وتجاهل غير المرتبط بها)."
@@ -2980,7 +2994,7 @@ class AboodControlBot:
                 f"📊 <b>إحصائيات الإشارات اليوم:</b> <code>{wins_today}/{total_today}</code> ({rate_today:.1f}%)\n"
                 f"💵 <b>عائد تداول الإشارات:</b> <code>${turnover_str}</code>\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"📢 <b>القناة المصدر:</b> <code>@{self.sig_source_username}</code> (<code>{self.sig_source_chat_id}</code>)\n"
+                f"📢 <b>القناة المصدر:</b> <b>{html.escape(self.svc_channel_names.get('SIGNALS', self.sig_source_username))}</b> — <code>@{self.sig_source_username}</code> (<code>{self.sig_source_chat_id}</code>)\n"
                 f"💵 <b>المبلغ الأساسي:</b> <code>${self.sig_base_amount:g}</code>\n"
                 f"🔁 <b>عدد التدبيلات:</b> <code>{self.sig_mtg_steps}</code> (إجمالي {1 + self.sig_mtg_steps} محاولات)\n"
                 f"✖️ <b>حجم التدبيل:</b> {mult_desc}\n"
@@ -5859,7 +5873,7 @@ class AboodControlBot:
                         f"{dir_line}\n"
                         f"╰━━━━━━━━━━━━━━━╯"
                     )
-                    posted_uid = self.enqueue_new_signal(j_card)
+                    posted_uid = j_item.get("signal_uid") or self.enqueue_new_signal(j_card)
                     exact_candle_start = (int(j_item["entry_epoch_utc"] // 60) * 60) + int(round(self.server_hour_shift))
                     log("JOCKER_EXEC", f"🃏 تنفيذ إشارة Jocker15M على {sig_sym_clean} الساعة {j_item['entry_time_utc3_str']}")
                     await self.open_trade(
@@ -6567,6 +6581,23 @@ class AboodControlBot:
             self.refresh_mode_state()
             log("EXPLOIT_QUEUED", f"🕳️ جدولة صفقة ثغرة على {sig_sym_clean} ({d['direction'].upper()} | {dur_s // 60}M) الساعة {t_str}")
 
+    async def _refresh_service_channel_name(self, client, svc_key: str, raw_chat_id: str):
+        if not client or not raw_chat_id:
+            return
+        try:
+            s_cid = raw_chat_id.strip()
+            if s_cid.lstrip("-").isdigit():
+                clean_num = s_cid.replace("-100", "").lstrip("-")
+                entity = await client.get_entity(int(f"-100{clean_num}"))
+            else:
+                entity = await client.get_entity(s_cid.lstrip("@"))
+            title = (getattr(entity, "title", None) or getattr(entity, "username", None) or "").strip()
+            if title:
+                self.svc_channel_names[svc_key] = title
+                self._save_bot_state()
+        except Exception:
+            pass
+
     async def telethon_channel_listener_loop(self):
         if not TELETHON_AVAILABLE:
             log("TELETHON_WARN", "مكتبة telethon غير مثبتة في البيئة.")
@@ -6590,6 +6621,10 @@ class AboodControlBot:
                 self.telethon_connected = True
                 me = await client.get_me()
                 log("TELETHON", f"✅ تم اتصال مستمع Telethon بحسابك ({getattr(me, 'first_name', 'User')}) بنجاح! يراقب @{self.sig_source_username}")
+                await self._refresh_service_channel_name(client, "SIGNALS", self.sig_source_chat_id or self.sig_source_username)
+                await self._refresh_service_channel_name(client, "FUTURE", self.future_channel_id)
+                await self._refresh_service_channel_name(client, "JOCKER15M", self.jocker_chat_id)
+                await self._refresh_service_channel_name(client, "EXPLOITS", self.exploit_chat_id)
 
                 # التحقق من الاشتراك في القناة العامة أو الانضمام لها تلقائياً إن أمكن
                 try:
@@ -6608,6 +6643,7 @@ class AboodControlBot:
                         chat = await event.get_chat()
                         cid = str(getattr(chat, "id", ""))
                         uname = str(getattr(chat, "username", "") or "").strip().lstrip("@").lower()
+                        ch_title = (getattr(chat, "title", None) or getattr(chat, "username", None) or "").strip()
 
                         target_id = self.sig_source_chat_id.strip().replace("-100", "")
                         clean_cid = cid.replace("-100", "")
@@ -6619,25 +6655,48 @@ class AboodControlBot:
                         elif target_user and uname and uname == target_user:
                             is_match = True
 
+                        if is_match:
+                            if ch_title and self.svc_channel_names.get("SIGNALS") != ch_title:
+                                self.svc_channel_names["SIGNALS"] = ch_title
+                                self._save_bot_state()
                         if is_match and self.svc_enabled.get("SIGNALS", False):
                             ukey = f"tl_{clean_cid}_{event.id}"
                             await self.process_incoming_external_signal(txt, ukey)
 
                         ex_target_id = self.exploit_chat_id.strip().replace("-100", "")
                         if ex_target_id and clean_cid == ex_target_id:
+                            if ch_title and self.svc_channel_names.get("EXPLOITS") != ch_title:
+                                self.svc_channel_names["EXPLOITS"] = ch_title
+                                self._save_bot_state()
                             await self.process_exploit_channel_message(txt)
 
                         j_target_id = self.jocker_chat_id.strip().replace("-100", "")
+                        if j_target_id and clean_cid == j_target_id:
+                            if ch_title and self.svc_channel_names.get("JOCKER15M") != ch_title:
+                                self.svc_channel_names["JOCKER15M"] = ch_title
+                                self._save_bot_state()
                         if j_target_id and clean_cid == j_target_id and self.svc_enabled.get("JOCKER15M", False):
                             j_key = f"joc_{clean_cid}_{event.id}"
                             if j_key not in self.jocker_recent_ids:
                                 self.jocker_recent_ids.add(j_key)
                                 j_parsed = parse_jocker15m_signal(txt, datetime.now(tz=TZ_UTC3))
                                 if j_parsed and j_parsed["entry_epoch_utc"] >= (time.time() - 5.0):
+                                    d_line = "┃ 🔴 <b>PUT DOWN 📉</b>" if j_parsed["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
+                                    j_card_now = (
+                                        f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
+                                        f"┃ 🃏 <b>Jocker15M (15M)</b>\n"
+                                        f"┃ 🏛 <code>{j_parsed['raw_pair']}</code>\n"
+                                        f"┃ ⏰ Entry  <code>{j_parsed['entry_time_utc3_str']}</code> [UTC+3]\n"
+                                        f"┃ ⏱ Expiry  M15\n"
+                                        f"{d_line}\n"
+                                        f"╰━━━━━━━━━━━━━━━╯"
+                                    )
+                                    j_uid = self.enqueue_new_signal(j_card_now)
+                                    j_parsed["signal_uid"] = j_uid
                                     self.jocker_pending_queue.append(j_parsed)
                                     self.jocker_pending_queue.sort(key=lambda x: x["entry_epoch_utc"])
                                     self.refresh_mode_state()
-                                    log("JOCKER_QUEUED", f"🃏 جدولة إشارة Jocker15M ({j_parsed['raw_pair']} 15M) الساعة {j_parsed['entry_time_utc3_str']}")
+                                    log("JOCKER_QUEUED", f"🃏 جدولة ونشر إشارة Jocker15M ({j_parsed['raw_pair']} 15M) الساعة {j_parsed['entry_time_utc3_str']}")
                     except Exception as ev_err:
                         log("TELETHON_MSG_ERR", f"خطأ أثناء قراءة رسالة Telethon: {ev_err}")
 
