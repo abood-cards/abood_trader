@@ -397,6 +397,73 @@ def extract_future_outcomes_list(text: str) -> list[str]:
     return []
 
 
+def parse_exploit_signal_step(text: str, now_utc3: datetime) -> dict | None:
+    """
+    يحلل رسائل جلسة «الثغرات» في السوق الحقيقي (غير OTC):
+    - يلتقط اسم الزوج الحقيقي (مثل AUDCHF, USDCAD, CHFJPY, EURGBP, CADCHF) ويتجاهل OTC.
+    - يلتقط المدة بالدقائق (مثل 1M, 2M, 3M) أو الوقت HH:MM إن وُجد.
+    - يلتقط الاتجاه من النص أو الملصقات (SELL / DOWN / بيع -> put ، CALL / UP / شراء -> call).
+    - يتعرف على رسائل إنهاء الجلسة (أنهت جلسة الثغرات / انتهت الجلسة).
+    """
+    if not text:
+        return None
+    u = text.upper().strip()
+
+    if any(end_k in u for end_k in ("أنهت جلسة", "انهت جلسة", "انتهت الجلسة", "نهاية الجلسة", "انتهى البث", "SESSION ENDED", "END SESSION")):
+        return {"_session_end": True}
+
+    if any(skip_k in u for skip_k in ("إخلاء المسؤولية", "اخلاء المسؤولية", "تحذير المخاطر", "بسم الله", "اللهم بارك", "النتائج", "WIN", "LOSS")):
+        if not re.search(r'\b[A-Z]{6}\b', u) and not re.search(r'\b\d{1,2}\s*M\b', u):
+            return None
+
+    pair_m = re.search(r'\b([A-Z]{6}(?:[\s\-_]*OTC)?)\b', u)
+    raw_pair = ""
+    if pair_m:
+        cand = pair_m.group(1).upper().replace(" ", "").replace("-", "_")
+        if "OTC" in cand:
+            return {"_otc_skipped": True}
+        if cand not in ("PUT", "CALL", "SELL", "BUY", "JOKER", "BOT", "UTC", "WIN", "LOSS"):
+            if len(cand) == 6 and cand.isalpha():
+                raw_pair = cand
+
+    dur_sec = None
+    dur_m = re.search(r'(?<!\d)(\d{1,2})\s*M\b', u)
+    if dur_m:
+        d_mins = int(dur_m.group(1))
+        if 1 <= d_mins <= 60:
+            dur_sec = d_mins * 60
+
+    time_m = re.search(r'(?<!\d)(\d{1,2}):(\d{2})(?::(\d{2}))?(?!\d)', u)
+    entry_epoch = None
+    entry_str = ""
+    if time_m:
+        t_h, t_m, t_s = int(time_m.group(1)), int(time_m.group(2)), int(time_m.group(3) or "0")
+        if 0 <= t_h <= 23 and 0 <= t_m <= 59 and 0 <= t_s <= 59:
+            target_dt = now_utc3.replace(hour=t_h, minute=t_m, second=t_s, microsecond=0)
+            if (now_utc3 - target_dt).total_seconds() > 43200:
+                target_dt += timedelta(days=1)
+            entry_str = target_dt.strftime("%H:%M:%S")
+            entry_epoch = target_dt.timestamp()
+
+    direction = None
+    if re.search(r'(?:\bPUT\b|\bSELL\b|بيع|هبوط|DOWN)', u):
+        direction = "put"
+    elif re.search(r'(?:\bCALL\b|\bBUY\b|شراء|صعود|UP)', u):
+        direction = "call"
+
+    if not raw_pair and dur_sec is None and entry_epoch is None and not direction:
+        return None
+
+    return {
+        "raw_pair": raw_pair,
+        "base_code": raw_pair,
+        "duration_sec": dur_sec,
+        "direction": direction,
+        "entry_time_utc3_str": entry_str,
+        "entry_epoch_utc": entry_epoch
+    }
+
+
 def parse_jocker15m_signal(text: str, now_utc3: datetime) -> dict | None:
     if not text:
         return None
@@ -623,6 +690,7 @@ class AboodControlBot:
             "PULSE": False,
             "FUTURE": False,
             "JOCKER15M": False,
+            "EXPLOITS": False,
         }
         self.svc_payout_filter_enabled = {
             "CHESS": True,
@@ -630,6 +698,7 @@ class AboodControlBot:
             "PULSE": True,
             "FUTURE": False,
             "JOCKER15M": False,
+            "EXPLOITS": True,
         }
         self.svc_min_payout = {
             "CHESS": 90,
@@ -637,6 +706,7 @@ class AboodControlBot:
             "PULSE": 90,
             "FUTURE": 80,
             "JOCKER15M": 80,
+            "EXPLOITS": 85,
         }
 
         # إعدادات خدمة Jocker15M (مدة ثابتة 15M، زوج EURUSD، تدبيلة واحدة افتراضيًا)
@@ -650,6 +720,20 @@ class AboodControlBot:
         self.jocker_stats_date = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
         self.jocker_daily_records = []
         self.jocker_total_turnover = 0.0
+
+        # إعدادات خدمة «الثغرات» (EXPLOITS — السوق الحقيقي فقط غير OTC، تتوقف عند نهاية الجلسة)
+        self.exploit_base_amount = 10.0
+        self.exploit_mtg_steps = 1
+        self.exploit_mtg_multiplier = 2.0
+        self.exploit_entry_delay = 0.25
+        self.exploit_chat_id = os.getenv("EXPLOITS_CHAT_ID", "3876033893").strip()
+        self.exploit_session_active = False
+        self.exploit_draft_signal = {}
+        self.exploit_pending_queue = []
+        self.exploit_recent_ids = set()
+        self.exploit_stats_date = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
+        self.exploit_daily_records = []
+        self.exploit_total_turnover = 0.0
 
         # الإعدادات الأساسية المشتركة (الحسابات + الحدود الدقيقة + التعزيز الذكي)
         self.is_running = False
@@ -1411,6 +1495,10 @@ class AboodControlBot:
             self.jocker_stats_date = today_s
             self.jocker_daily_records.clear()
             self.jocker_total_turnover = 0.0
+        elif sc == "EXPLOITS":
+            self.exploit_stats_date = today_s
+            self.exploit_daily_records.clear()
+            self.exploit_total_turnover = 0.0
         else:
             self.stats_date = today_s
             self.daily_records.clear()
@@ -1456,6 +1544,16 @@ class AboodControlBot:
                 self.jocker_daily_records.clear()
                 self.jocker_total_turnover = 0.0
             self.jocker_daily_records.append({
+                "pair": pair_name,
+                "result": "WIN" if is_win else "LOSS",
+                "step": attempt_num
+            })
+        elif trade_source == "EXPLOITS":
+            if today_str != self.exploit_stats_date:
+                self.exploit_stats_date = today_str
+                self.exploit_daily_records.clear()
+                self.exploit_total_turnover = 0.0
+            self.exploit_daily_records.append({
                 "pair": pair_name,
                 "result": "WIN" if is_win else "LOSS",
                 "step": attempt_num
@@ -1506,6 +1604,10 @@ class AboodControlBot:
             records = self.jocker_daily_records
             turnover_val = self.jocker_total_turnover
             title_badge = "🃏 إحصائيات Jocker15M"
+        elif src == "EXPLOITS":
+            records = self.exploit_daily_records
+            turnover_val = self.exploit_total_turnover
+            title_badge = "🕳️ إحصائيات الثغرات (السوق الحقيقي)"
         else:
             records = self.daily_records
             turnover_val = self.total_turnover
@@ -1658,6 +1760,8 @@ class AboodControlBot:
             orig = self.future_base_amount
         elif src == "JOCKER15M":
             orig = self.jocker_base_amount
+        elif src == "EXPLOITS":
+            orig = self.exploit_base_amount
         else:
             orig = self.base_amount
         if self.boost_enabled and self.in_boost_recovery:
@@ -1667,15 +1771,17 @@ class AboodControlBot:
     def get_trade_ladder(self, custom_base: float | None = None, source: str | None = None) -> list[float]:
         src = source or self.bot_engine_mode
         active_base = custom_base if custom_base is not None else self.get_current_entry_base(source=src)
-        if src in ("SIGNALS", "PULSE", "FUTURE", "JOCKER15M"):
+        if src in ("SIGNALS", "PULSE", "FUTURE", "JOCKER15M", "EXPLOITS"):
             if src == "SIGNALS":
                 steps_cfg, mult_cfg = self.sig_mtg_steps, self.sig_mtg_multiplier
             elif src == "PULSE":
                 steps_cfg, mult_cfg = self.pulse_mtg_steps, self.pulse_mtg_multiplier
             elif src == "FUTURE":
                 steps_cfg, mult_cfg = self.future_mtg_steps, self.future_mtg_multiplier
-            else:
+            elif src == "JOCKER15M":
                 steps_cfg, mult_cfg = self.jocker_mtg_steps, self.jocker_mtg_multiplier
+            else:
+                steps_cfg, mult_cfg = self.exploit_mtg_steps, self.exploit_mtg_multiplier
             total_attempts = 1 + max(0, steps_cfg)
             mult = max(0.1, mult_cfg)
             ladder = []
@@ -1774,6 +1880,7 @@ class AboodControlBot:
             "PULSE": "⚡ القنص",
             "FUTURE": "🗓️ المستقبلية",
             "JOCKER15M": "🃏 Jocker15M",
+            "EXPLOITS": "🕳️ الثغرات",
         }
         mk_svc_btn = lambda code: {
             "text": f"{'🟢' if self.svc_enabled.get(code) else '🔴'} {'▶ ' if self.selected_service_view == code else ''}{svc_titles[code]}",
@@ -1831,6 +1938,22 @@ class AboodControlBot:
                 ],
                 [
                     {"text": "📊 تحليل فترة Jocker15M", "callback_data": "jocker_analyze_period"}
+                ]
+            ]
+        elif cur_view == "EXPLOITS":
+            emult_lbl = f"×{self.exploit_mtg_multiplier:g}" + (" (ثابت)" if self.exploit_mtg_multiplier == 1 else "")
+            svc_specific_rows = [
+                [
+                    {"text": f"💵 الأساسي (${self.exploit_base_amount:g})", "callback_data": "set_exploit_amount"},
+                    {"text": f"🔁 التدبيلات ({self.exploit_mtg_steps})", "callback_data": "set_exploit_steps"}
+                ],
+                [
+                    {"text": f"✖️ حجم التدبيل ({emult_lbl})", "callback_data": "set_exploit_mult"},
+                    {"text": f"⏱ التأخير (+{self.exploit_entry_delay:g}ث)", "callback_data": "set_exploit_delay"}
+                ],
+                [
+                    {"text": "📢 ضبط قناة الثغرات", "callback_data": "set_exploit_chat"},
+                    {"text": f"📋 المجدولة ({len(self.exploit_pending_queue)})", "callback_data": "exploit_view_queue"}
                 ]
             ]
         elif cur_view == "FUTURE":
@@ -1941,7 +2064,8 @@ class AboodControlBot:
             [toggle_btn, {"text": "📡 تحديث الحالة", "callback_data": "cmd_status"}],
             [mk_svc_btn("CHESS"), mk_svc_btn("SIGNALS")],
             [mk_svc_btn("PULSE"), mk_svc_btn("FUTURE")],
-            [mk_svc_btn("JOCKER15M"), cur_svc_toggle],
+            [mk_svc_btn("JOCKER15M"), mk_svc_btn("EXPLOITS")],
+            [cur_svc_toggle],
             [p_filt_toggle_btn, p_filt_set_btn],
             *svc_specific_rows,
             [mode_btn, {"text": "👤 إدارة الحسابات", "callback_data": "menu_accounts"}],
@@ -2957,6 +3081,41 @@ class AboodControlBot:
                 f"🛡️ <b>وضع التعزيز:</b> {boost_status}"
             )
 
+        # لوحة وضع خدمة «الثغرات» (السوق الحقيقي فقط غير OTC)
+        if self.selected_service_view == "EXPLOITS":
+            e_ladder = self.get_trade_ladder(source="EXPLOITS")
+            e_ladder_str = " ⬅️ ".join(f"${x}" for x in e_ladder)
+            e_total = len(self.exploit_daily_records)
+            e_wins = sum(1 for r in self.exploit_daily_records if r["result"] == "WIN")
+            e_rate = (e_wins / e_total * 100.0) if e_total > 0 else 0.0
+            e_turn = format_money(self.exploit_total_turnover)
+            emult_desc = (
+                f"<code>×{self.exploit_mtg_multiplier:g}</code> (مبلغ ثابت)"
+                if self.exploit_mtg_multiplier == 1
+                else f"<code>×{self.exploit_mtg_multiplier:g}</code> (<code>{e_ladder_str}</code>)"
+            )
+            e_act = (
+                f"⏳ القادمة: <code>{self.exploit_pending_queue[0]['raw_pair']}</code> الساعة <code>{self.exploit_pending_queue[0]['entry_time_utc3_str']}</code>"
+                if self.exploit_pending_queue
+                else ("🟢 الجلسة نشطة — يراقب أزواج السوق الحقيقي فقط" if self.exploit_session_active else "📡 يراقب قناة الثغرات (<code>3876033893</code>) للسوق الحقيقي فقط")
+            )
+            e_p_str = f"🟢 ≥{self.svc_min_payout.get('EXPLOITS', 85)}%" if self.svc_payout_filter_enabled.get("EXPLOITS") else "🔴 متوقف"
+            return (
+                f"🕳️ <b>لوحة إدارة عبود تريدينج — خدمة الثغرات (السوق الحقيقي)</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"⚙️ <b>البوت الكلي:</b> {status_icon} | <b>الخدمة:</b> {'🟢 مفعّلة' if self.svc_enabled.get('EXPLOITS') else '🔴 متوقفة'}\n"
+                f"🔀 <b>الخدمات المفعّلة حاليًا:</b> <code>{active_svcs_txt}</code>\n"
+                f"👤 <b>الحساب النشط:</b> <b>{safe_acc_name}</b> (<code>{acc['uid']}</code>) | {acc_mode_str}\n"
+                f"💰 <b>{bal_label}:</b> <code>{bal_str}</code> | 🌐 <b>السيرفر:</b> {conn_icon}\n"
+                f"📍 <b>النشاط:</b> {e_act}\n"
+                f"📊 <b>إحصائيات الثغرات اليوم:</b> <code>{e_wins}/{e_total}</code> ({e_rate:.1f}%) | 💵 <code>${e_turn}</code>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"🌐 <b>السوق:</b> <code>السوق الحقيقي فقط (تجاهل OTC)</code>\n"
+                f"💵 <b>المبلغ الأساسي:</b> <code>${self.exploit_base_amount:g}</code> | 🔁 <b>التدبيلات:</b> <code>{self.exploit_mtg_steps}</code>\n"
+                f"✖️ <b>حجم التدبيل:</b> {emult_desc} | 📈 <b>شرط النسبة:</b> {e_p_str}\n"
+                f"🎯 <b>الحدود:</b> {limits_status} | 🛡️ <b>التعزيز:</b> {boost_status}"
+            )
+
         # لوحة وضع قناة Jocker15M (مدة ثابتة 15M، زوج EURUSD، تدبيلة واحدة)
         if self.selected_service_view == "JOCKER15M":
             j_ladder = self.get_trade_ladder(source="JOCKER15M")
@@ -3528,6 +3687,36 @@ class AboodControlBot:
                                         c["sent_to_ch"] = True
                                         flushed += 1
                                 await self.send_admin(f"✅ تم تأكيد إرسال <code>{flushed}</code> إشارة مجدولة إلى القناة الخاصة.")
+                            continue
+                        elif data == "set_exploit_amount":
+                            self.awaiting_input = "EXPLOIT_BASE_AMOUNT"
+                            await self.send_admin("💵 أرسل المبلغ الأساسي لخدمة <b>الثغرات</b> (مثال: <code>10</code>):")
+                            continue
+                        elif data == "set_exploit_steps":
+                            self.awaiting_input = "EXPLOIT_MTG_STEPS"
+                            await self.send_admin("🔁 أرسل عدد التدبيلات لخدمة <b>الثغرات</b> (مثال: <code>1</code>):")
+                            continue
+                        elif data == "set_exploit_mult":
+                            self.awaiting_input = "EXPLOIT_MTG_MULT"
+                            await self.send_admin("✖️ أرسل حجم (مضاعف) التدبيل لخدمة <b>الثغرات</b> (مثال: <code>1</code> أو <code>2</code>):")
+                            continue
+                        elif data == "set_exploit_delay":
+                            self.awaiting_input = "EXPLOIT_DELAY"
+                            await self.send_admin("⏱ أرسل تأخير الدخول بالثواني لخدمة <b>الثغرات</b> (مثال: <code>0.25</code>):")
+                            continue
+                        elif data == "set_exploit_chat":
+                            self.awaiting_input = "EXPLOIT_CHAT_ID"
+                            await self.send_admin(f"📢 القناة الحالية للثغرات: <code>{self.exploit_chat_id}</code> — أرسل الآيدي الجديد:")
+                            continue
+                        elif data == "exploit_view_queue":
+                            if not self.exploit_pending_queue:
+                                await self.send_admin("📋 لا توجد صفقات ثغرات مجدولة حاليًا.")
+                            else:
+                                lns = [
+                                    f"{i}. <code>{x['entry_time_utc3_str']}</code> | <b>{x['raw_pair']}</b> | {'🟢 CALL' if x['direction'] == 'call' else '🔴 PUT'}"
+                                    for i, x in enumerate(self.exploit_pending_queue, start=1)
+                                ]
+                                await self.send_admin("📋 <b>صفقات الثغرات المجدولة:</b>\n" + "\n".join(lns))
                             continue
                         elif data == "set_jocker_amount":
                             self.awaiting_input = "JOCKER_BASE_AMOUNT"
@@ -4307,6 +4496,51 @@ class AboodControlBot:
                                     await self.send_admin(f"✅ تم ضبط شرط نسبة الزوج لخدمة <b>{sv_k}</b> إلى <b>≥ {pv}%</b> وتفعيله.", self.build_main_keyboard())
                             except ValueError:
                                 pass
+                        elif self.awaiting_input == "EXPLOIT_BASE_AMOUNT":
+                            try:
+                                val = float(text.replace("$", ""))
+                                if val >= 1:
+                                    self.exploit_base_amount = val
+                                    self._save_bot_state()
+                                    self.awaiting_input = None
+                                    await self.send_admin(f"✅ تم ضبط المبلغ الأساسي لخدمة <b>الثغرات</b> إلى <b>${val:g}</b>.", self.build_main_keyboard())
+                            except ValueError:
+                                pass
+                        elif self.awaiting_input == "EXPLOIT_MTG_STEPS":
+                            try:
+                                st = int(text)
+                                if 0 <= st <= 10:
+                                    self.exploit_mtg_steps = st
+                                    self._save_bot_state()
+                                    self.awaiting_input = None
+                                    await self.send_admin(f"✅ تم ضبط تدبيلات <b>الثغرات</b> إلى <b>{st}</b>.", self.build_main_keyboard())
+                            except ValueError:
+                                pass
+                        elif self.awaiting_input == "EXPLOIT_MTG_MULT":
+                            try:
+                                mv = float(text.lower().replace("×", "").replace("x", "").strip())
+                                if 0.5 <= mv <= 10.0:
+                                    self.exploit_mtg_multiplier = mv
+                                    self._save_bot_state()
+                                    self.awaiting_input = None
+                                    await self.send_admin(f"✅ تم ضبط حجم تدبيل <b>الثغرات</b> إلى <b>×{mv:g}</b>.", self.build_main_keyboard())
+                            except ValueError:
+                                pass
+                        elif self.awaiting_input == "EXPLOIT_DELAY":
+                            try:
+                                dv = float(text)
+                                if 0.0 <= dv <= 2.0:
+                                    self.exploit_entry_delay = dv
+                                    self._save_bot_state()
+                                    self.awaiting_input = None
+                                    await self.send_admin(f"✅ تم ضبط تأخير <b>الثغرات</b> إلى <b>+{dv:g}ث</b>.", self.build_main_keyboard())
+                            except ValueError:
+                                pass
+                        elif self.awaiting_input == "EXPLOIT_CHAT_ID":
+                            self.exploit_chat_id = text.strip()
+                            self._save_bot_state()
+                            self.awaiting_input = None
+                            await self.send_admin(f"✅ تم تحديث قناة الثغرات إلى <code>{self.exploit_chat_id}</code>.", self.build_main_keyboard())
                         elif self.awaiting_input == "JOCKER_BASE_AMOUNT":
                             try:
                                 val = float(text.replace("$", ""))
@@ -5129,6 +5363,8 @@ class AboodControlBot:
             self.future_total_turnover += amount
         elif trade_source == "JOCKER15M":
             self.jocker_total_turnover += amount
+        elif trade_source == "EXPLOITS":
+            self.exploit_total_turnover += amount
         else:
             self.total_turnover += amount
         self.current_cycle_spent += amount
@@ -5238,6 +5474,9 @@ class AboodControlBot:
             if self.jocker_pending_queue:
                 earliest_joc = min(j["entry_epoch_utc"] + self.jocker_entry_delay for j in self.jocker_pending_queue)
                 deadlines.append(earliest_joc - now_utc)
+            if self.exploit_pending_queue:
+                earliest_ex = min(ex["entry_epoch_utc"] + self.exploit_entry_delay for ex in self.exploit_pending_queue)
+                deadlines.append(earliest_ex - now_utc)
 
             min_remaining = min(deadlines)
             if min_remaining > 1.5:
@@ -5394,6 +5633,8 @@ class AboodControlBot:
                                     orig_b = self.future_base_amount
                                 elif t_source == "JOCKER15M":
                                     orig_b = self.jocker_base_amount
+                                elif t_source == "EXPLOITS":
+                                    orig_b = self.exploit_base_amount
                                 else:
                                     orig_b = self.sig_base_amount
                                 self.effective_base_amount = orig_b + self.boost_increment
@@ -5631,6 +5872,36 @@ class AboodControlBot:
                         cycle_base=self.get_current_entry_base(source="JOCKER15M"),
                         trade_source="JOCKER15M",
                         duration_sec=900
+                    )
+                self.refresh_mode_state()
+
+            # ========================================================
+            # 2.95) تنفيذ إشارات «الثغرات» (السوق الحقيقي فقط غير OTC)
+            # ========================================================
+            if self.exploit_pending_queue and self.is_running and self.svc_enabled.get("EXPLOITS", False):
+                due_exploits = [ex for ex in self.exploit_pending_queue if now_utc >= (ex["entry_epoch_utc"] + self.exploit_entry_delay)]
+                for ex_item in due_exploits:
+                    if ex_item in self.exploit_pending_queue:
+                        self.exploit_pending_queue.remove(ex_item)
+                    if not self.is_running or self.check_and_enforce_limits():
+                        break
+                    if (now_utc - ex_item["entry_epoch_utc"]) > 8.0:
+                        continue
+                    asset = ex_item["base_code"]
+                    if "_otc" in asset.lower():
+                        continue
+                    exact_candle_start = (int(ex_item["entry_epoch_utc"] // 60) * 60) + int(round(self.server_hour_shift))
+                    log("EXPLOIT_EXEC", f"🕳️ تنفيذ صفقة ثغرة على {asset} ({ex_item['direction'].upper()}) الساعة {ex_item['entry_time_utc3_str']}")
+                    await self.open_trade(
+                        asset,
+                        ex_item["direction"],
+                        g_idx=0,
+                        p_idx=0,
+                        trade_minute=exact_candle_start,
+                        signal_uid=ex_item.get("signal_uid"),
+                        cycle_base=self.get_current_entry_base(source="EXPLOITS"),
+                        trade_source="EXPLOITS",
+                        duration_sec=int(ex_item.get("duration_sec") or 60)
                     )
                 self.refresh_mode_state()
 
@@ -6197,6 +6468,105 @@ class AboodControlBot:
         await site.start()
         log("WEB", f"تم تشغيل خادم المراقبة على المنفذ {port} ✅")
 
+    async def process_exploit_channel_message(self, text: str):
+        if not text:
+            return
+        u = text.upper().strip()
+
+        if any(k in u for k in ("بدأت الجلسة", "بدء الجلسة", "بسم الله", "SESSION STARTED", "START SESSION")):
+            self.exploit_session_active = True
+            self.exploit_draft_signal = {}
+            log("EXPLOIT_SESSION", "🟢 بدأت جلسة الثغرات في القناة — جاهز لالتقاط إشارات السوق الحقيقي.")
+
+        parsed = parse_exploit_signal_step(text, datetime.now(tz=TZ_UTC3))
+        if not parsed:
+            return
+
+        if parsed.get("_session_end"):
+            self.exploit_session_active = False
+            self.exploit_draft_signal = {}
+            self.exploit_pending_queue.clear()
+            self.svc_enabled["EXPLOITS"] = False
+            self.refresh_mode_state()
+            log("EXPLOIT_END", "🛑 وصلت رسالة نهاية الجلسة في الثغرات — إيقاف خدمة الثغرات تلقائيًا.")
+            await self.send_admin(
+                f"🛑 <b>انتهت جلسة الثغرات في القناة</b>\n"
+                f"📌 تم إيقاف تنفيذ الثغرات تلقائيًا لحين بدء جلسة جديدة.",
+                self.build_main_keyboard()
+            )
+            return
+
+        if parsed.get("_otc_skipped"):
+            log("EXPLOIT_OTC_SKIP", "⚪ تجاهل زوج OTC لأن خدمة الثغرات تعمل فقط على السوق الحقيقي.")
+            return
+
+        if not self.svc_enabled.get("EXPLOITS", False) or not self.is_running:
+            return
+
+        if parsed.get("base_code"):
+            prev_dur = self.exploit_draft_signal.get("duration_sec", 60)
+            prev_ep = self.exploit_draft_signal.get("entry_epoch_utc")
+            prev_t = self.exploit_draft_signal.get("entry_time_utc3_str", "")
+            self.exploit_draft_signal = {
+                "base_code": parsed["base_code"],
+                "raw_pair": parsed["raw_pair"],
+                "duration_sec": parsed.get("duration_sec") or prev_dur,
+                "entry_epoch_utc": parsed.get("entry_epoch_utc") or prev_ep,
+                "entry_time_utc3_str": parsed.get("entry_time_utc3_str") or prev_t,
+                "created_ts": time.time()
+            }
+        if parsed.get("duration_sec"):
+            self.exploit_draft_signal["duration_sec"] = parsed["duration_sec"]
+        if parsed.get("entry_epoch_utc"):
+            self.exploit_draft_signal["entry_epoch_utc"] = parsed["entry_epoch_utc"]
+            self.exploit_draft_signal["entry_time_utc3_str"] = parsed["entry_time_utc3_str"]
+        if parsed.get("direction"):
+            self.exploit_draft_signal["direction"] = parsed["direction"]
+
+        d = self.exploit_draft_signal
+        if d.get("base_code") and d.get("direction"):
+            real_asset = d["base_code"]
+            if "_OTC" in real_asset.upper():
+                self.exploit_draft_signal = {}
+                return
+
+            if self.open_assets and real_asset not in self.open_assets:
+                log("EXPLOIT_CLOSED", f"⚪ الزوج الحقيقي {real_asset} غير متاح حاليًا في السوق الحقيقي.")
+                self.exploit_draft_signal = {}
+                return
+
+            now_ep = time.time()
+            ep = d.get("entry_epoch_utc") or (now_ep + 0.2)
+            t_str = d.get("entry_time_utc3_str") or datetime.now(tz=TZ_UTC3).strftime("%H:%M:%S")
+            dur_s = int(d.get("duration_sec") or 60)
+
+            sig_sym_clean = self.format_signal_symbol(real_asset)
+            dir_line = "┃ 🔴 <b>PUT DOWN 📉</b>" if d["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
+            ex_card = (
+                f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
+                f"┃ 🕳️ <b>ثغرة (سوق حقيقي • {dur_s // 60}M)</b>\n"
+                f"┃ 🏛 <code>{sig_sym_clean}</code>\n"
+                f"┃ ⏰ Entry  <code>{t_str}</code> [UTC+3]\n"
+                f"┃ ⏱ Expiry  M{dur_s // 60}\n"
+                f"{dir_line}\n"
+                f"╰━━━━━━━━━━━━━━━╯"
+            )
+            posted_uid = self.enqueue_new_signal(ex_card)
+            self.exploit_pending_queue.append({
+                "asset": real_asset,
+                "base_code": real_asset,
+                "raw_pair": sig_sym_clean,
+                "direction": d["direction"],
+                "duration_sec": dur_s,
+                "entry_time_utc3_str": t_str,
+                "entry_epoch_utc": ep,
+                "signal_uid": posted_uid
+            })
+            self.exploit_pending_queue.sort(key=lambda x: x["entry_epoch_utc"])
+            self.exploit_draft_signal = {}
+            self.refresh_mode_state()
+            log("EXPLOIT_QUEUED", f"🕳️ جدولة صفقة ثغرة على {sig_sym_clean} ({d['direction'].upper()} | {dur_s // 60}M) الساعة {t_str}")
+
     async def telethon_channel_listener_loop(self):
         if not TELETHON_AVAILABLE:
             log("TELETHON_WARN", "مكتبة telethon غير مثبتة في البيئة.")
@@ -6252,6 +6622,10 @@ class AboodControlBot:
                         if is_match and self.svc_enabled.get("SIGNALS", False):
                             ukey = f"tl_{clean_cid}_{event.id}"
                             await self.process_incoming_external_signal(txt, ukey)
+
+                        ex_target_id = self.exploit_chat_id.strip().replace("-100", "")
+                        if ex_target_id and clean_cid == ex_target_id:
+                            await self.process_exploit_channel_message(txt)
 
                         j_target_id = self.jocker_chat_id.strip().replace("-100", "")
                         if j_target_id and clean_cid == j_target_id and self.svc_enabled.get("JOCKER15M", False):
