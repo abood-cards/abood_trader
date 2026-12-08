@@ -3077,49 +3077,6 @@ class AboodControlBot:
                 f"🛡️ <b>وضع التعزيز:</b> {boost_status}"
             )
 
-        # لوحة وضع القنص السريع المدمج (PULSE)
-        if self.selected_service_view == "PULSE":
-            p_ladder = self.get_trade_ladder(source="PULSE")
-            p_ladder_str = " ⬅️ ".join(f"${x}" for x in p_ladder)
-            p_total = len(self.pulse_daily_records)
-            p_wins = sum(1 for r in self.pulse_daily_records if r["result"] == "WIN")
-            p_rate = (p_wins / p_total * 100.0) if p_total > 0 else 0.0
-            p_turn = format_money(self.pulse_total_turnover)
-            pmult_desc = (
-                f"<code>×{self.pulse_mtg_multiplier:g}</code> (مبلغ ثابت)"
-                if self.pulse_mtg_multiplier == 1
-                else f"<code>×{self.pulse_mtg_multiplier:g}</code> (<code>{p_ladder_str}</code>)"
-            )
-            if self.active_trades:
-                t_names = " | ".join(
-                    f"{self.format_signal_symbol(t['asset'])} (${t['amount']})" for t in self.active_trades
-                )
-                p_act = f"⚡ صفقة نشطة (بانتظار نهاية الدقيقة/التدبيل): {t_names}"
-            elif self.pulse_pending_signal:
-                ps = self.pulse_pending_signal
-                p_act = f"🎯 مجهّز للدخول عند بداية الدقيقة ({ps['entry_time_utc3_str']}): {self.format_signal_symbol(ps['asset'])}"
-            else:
-                p_act = "🔍 يمسح ويحلل جميع الأزواج والعملات لاقتناص فرصة سريعة"
-
-            return (
-                f"⚡ <b>لوحة إدارة عبود تريدينج — وضع القنص السريع (Pulse)</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"⚙️ <b>الحالة:</b> {status_icon}\n"
-                f"👤 <b>الحساب النشط:</b> <b>{safe_acc_name}</b> (<code>{acc['uid']}</code>)\n"
-                f"🎛 <b>نوع الحساب:</b> {acc_mode_str}\n"
-                f"💰 <b>{bal_label}:</b> <code>{bal_str}</code>\n"
-                f"🌐 <b>السيرفر:</b> {conn_icon}\n"
-                f"📍 <b>النشاط:</b> {p_act}\n"
-                f"📊 <b>إحصائيات القنص اليوم:</b> <code>{p_wins}/{p_total}</code> ({p_rate:.1f}%)\n"
-                f"💵 <b>عائد تداول القنص:</b> <code>${p_turn}</code>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"💵 <b>المبلغ الأساسي:</b> <code>${self.pulse_base_amount:g}</code>\n"
-                f"🔁 <b>عدد التدبيلات:</b> <code>{self.pulse_mtg_steps}</code> (إجمالي {1 + self.pulse_mtg_steps} محاولات)\n"
-                f"✖️ <b>حجم التدبيل:</b> {pmult_desc}\n"
-                f"🎯 <b>الحدود (ربح/خسارة):</b> {limits_status}\n"
-                f"🛡️ <b>وضع التعزيز:</b> {boost_status}"
-            )
-
         # لوحة وضع الإشارات المستقبلية (FUTURE)
         if self.selected_service_view == "FUTURE":
             f_ladder = self.get_trade_ladder(source="FUTURE")
@@ -3557,7 +3514,24 @@ class AboodControlBot:
                         asyncio.create_task(self.tg_api("answerCallbackQuery", {"callback_query_id": cq["id"]}, req_timeout=10.0, retries=1))
 
                         # التبديل الجانبي بين استراتيجية الشطرنج وقناة الإشارات
-                        if data.startswith("switch_engine_"):
+                        if data == "ui_back_general":
+                            self.ui_screen = "GENERAL"
+                            self.awaiting_input = None
+                        elif data.startswith("ui_open_acc_settings_"):
+                            idx = int(data.replace("ui_open_acc_settings_", ""))
+                            if 0 <= idx < len(self.accounts):
+                                self.config_account_idx = idx
+                                self.ui_screen = "ACC_SETTINGS"
+                                self.awaiting_input = None
+                        elif data.startswith("ui_open_service_"):
+                            sv = data.replace("ui_open_service_", "")
+                            if sv in self.svc_enabled:
+                                self.selected_service_view = sv
+                                self.bot_engine_mode = sv
+                                self.ui_screen = "SERVICE"
+                                self.awaiting_input = None
+                                self._save_bot_state()
+                        elif data.startswith("switch_engine_"):
                             target_engine = data.replace("switch_engine_", "")
                             if target_engine in ("CHESS", "SIGNALS", "PULSE", "FUTURE") and target_engine != self.bot_engine_mode:
                                 self.bot_engine_mode = target_engine
