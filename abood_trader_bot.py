@@ -684,6 +684,7 @@ class AboodControlBot:
 
         # التشغيل المتعدد للخدمات (CHESS / SIGNALS / PULSE / FUTURE / JOCKER15M)
         self.selected_service_view = "CHESS"
+        self.ui_screen = "GENERAL"
         self.svc_enabled = {
             "CHESS": True,
                         "FUTURE": False,
@@ -3075,7 +3076,7 @@ class AboodControlBot:
         )
 
     async def tg_api(self, method: str, payload: dict, req_timeout: float = 15.0, retries: int = 3):
-        if not self.http_session:
+        if not self.http_session or getattr(self.http_session, 'closed', False):
             return None
         url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
         timeout_cfg = aiohttp.ClientTimeout(total=req_timeout)
