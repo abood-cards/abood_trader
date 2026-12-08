@@ -1942,18 +1942,20 @@ class AboodControlBot:
 
         svc_titles = {
             "CHESS": "♟ الشطرنج",
-            "SIGNALS": "📡 الإشارات",
             "FUTURE": "🗓️ المستقبلية",
             "JOCKER15M": "🃏 Jocker15M",
             "EXPLOITS": "🕳️ الثغرات",
         }
+        acc = self._get_target_cfg_account()
+        acc_sv = acc.get("cfg", {}).get("services", {})
+
         mk_svc_btn = lambda code: {
-            "text": f"{'🟢' if self.svc_enabled.get(code) else '🔴'} {'▶ ' if self.selected_service_view == code else ''}{svc_titles[code]}",
+            "text": f"{'🟢' if acc_sv.get(code, self.svc_enabled.get(code)) else '🔴'} {'▶ ' if self.selected_service_view == code else ''}{svc_titles[code]}",
             "callback_data": f"select_svc_view_{code}"
         }
 
         cur_view = self.selected_service_view if self.selected_service_view in svc_titles else "CHESS"
-        cur_svc_on = self.svc_enabled.get(cur_view, False)
+        cur_amt, cur_stp, cur_mlt, cur_svc_on = self._get_acc_svc_config_snapshot(acc, cur_view)
         cur_svc_toggle = {
             "text": f"{'⏹ إيقاف' if cur_svc_on else '▶️ تشغيل'} {svc_titles[cur_view]}",
             "callback_data": f"toggle_svc_run_{cur_view}"
@@ -1977,7 +1979,7 @@ class AboodControlBot:
         )
         active_multi_cnt = sum(1 for i, a in enumerate(self.accounts) if i == self.active_account_idx or a.get("cfg", {}).get("enabled"))
         accounts_btn = {
-            "text": f"👥 الحسابات المتعددة ({active_multi_cnt}/{len(self.accounts)})",
+            "text": f"👥 إدارة الحسابات ({active_multi_cnt}/{len(self.accounts)})",
             "callback_data": "menu_accounts"
         }
         limits_btn = {
@@ -1990,11 +1992,11 @@ class AboodControlBot:
         }
 
         if cur_view == "JOCKER15M":
-            jmult_lbl = f"×{self.jocker_mtg_multiplier:g}" + (" (ثابت)" if self.jocker_mtg_multiplier == 1 else "")
+            jmult_lbl = f"×{cur_mlt:g}" + (" (ثابت)" if cur_mlt == 1 else "")
             svc_specific_rows = [
                 [
-                    {"text": f"💵 المبلغ (${self.jocker_base_amount:g})", "callback_data": "set_jocker_amount"},
-                    {"text": f"🔁 التدبيلات ({self.jocker_mtg_steps})", "callback_data": "set_jocker_steps"}
+                    {"text": f"💵 المبلغ (${cur_amt:g})", "callback_data": "set_jocker_amount"},
+                    {"text": f"🔁 التدبيلات ({cur_stp})", "callback_data": "set_jocker_steps"}
                 ],
                 [
                     {"text": f"✖️ المضاعف ({jmult_lbl})", "callback_data": "set_jocker_mult"},
@@ -2009,11 +2011,11 @@ class AboodControlBot:
                 ]
             ]
         elif cur_view == "EXPLOITS":
-            emult_lbl = f"×{self.exploit_mtg_multiplier:g}" + (" (ثابت)" if self.exploit_mtg_multiplier == 1 else "")
+            emult_lbl = f"×{cur_mlt:g}" + (" (ثابت)" if cur_mlt == 1 else "")
             svc_specific_rows = [
                 [
-                    {"text": f"💵 المبلغ (${self.exploit_base_amount:g})", "callback_data": "set_exploit_amount"},
-                    {"text": f"🔁 التدبيلات ({self.exploit_mtg_steps})", "callback_data": "set_exploit_steps"}
+                    {"text": f"💵 المبلغ (${cur_amt:g})", "callback_data": "set_exploit_amount"},
+                    {"text": f"🔁 التدبيلات ({cur_stp})", "callback_data": "set_exploit_steps"}
                 ],
                 [
                     {"text": f"✖️ المضاعف ({emult_lbl})", "callback_data": "set_exploit_mult"},
@@ -2021,15 +2023,15 @@ class AboodControlBot:
                 ]
             ]
         elif cur_view == "FUTURE":
-            fmult_lbl = f"×{self.future_mtg_multiplier:g}" + (" (ثابت)" if self.future_mtg_multiplier == 1 else "")
+            fmult_lbl = f"×{cur_mlt:g}" + (" (ثابت)" if cur_mlt == 1 else "")
             svc_specific_rows = [
                 [
                     {"text": "📥 إضافة إشارات مستقبلية", "callback_data": "future_add_batch"},
                     {"text": f"📋 المجدولة ({len(self.future_pending_queue)})", "callback_data": "future_view_queue"}
                 ],
                 [
-                    {"text": f"💵 المبلغ (${self.future_base_amount:g})", "callback_data": "set_future_amount"},
-                    {"text": f"🔁 التدبيلات ({self.future_mtg_steps})", "callback_data": "set_future_steps"}
+                    {"text": f"💵 المبلغ (${cur_amt:g})", "callback_data": "set_future_amount"},
+                    {"text": f"🔁 التدبيلات ({cur_stp})", "callback_data": "set_future_steps"}
                 ],
                 [
                     {"text": f"✖️ المضاعف ({fmult_lbl})", "callback_data": "set_future_mult"},
@@ -2083,9 +2085,9 @@ class AboodControlBot:
                     {"text": f"🎯 الصفقات ({self.max_concurrent_trades}/{self.max_locked_pairs})", "callback_data": "set_concurrent_trades"}
                 ],
                 [fast_btn, cont_btn],
-                [{"text": f"💵 المبلغ (${self.base_amount:g})", "callback_data": "set_amount"}, mtg_toggle_btn],
+                [{"text": f"💵 المبلغ (${cur_amt:g})", "callback_data": "set_amount"}, mtg_toggle_btn],
                 [
-                    {"text": f"🌐 العام ({self.global_steps})", "callback_data": "set_global_steps"},
+                    {"text": f"🌐 العام ({cur_stp})", "callback_data": "set_global_steps"},
                     {"text": f"🏛 الزوج ({self.pair_steps})", "callback_data": "set_pair_steps"}
                 ],
                 [{"text": f"⏱ التقديم ({self.entry_lead_seconds}ث)", "callback_data": "set_lead"}]
@@ -2093,12 +2095,12 @@ class AboodControlBot:
 
         rows = [
             [toggle_btn, {"text": "🔄 تحديث", "callback_data": "cmd_status"}],
-            [mk_svc_btn("CHESS"), mk_svc_btn("SIGNALS")],
-            [mk_svc_btn("FUTURE"), mk_svc_btn("JOCKER15M")],
-            [mk_svc_btn("EXPLOITS"), cur_svc_toggle],
+            [accounts_btn, mode_btn],
+            [mk_svc_btn("CHESS"), mk_svc_btn("FUTURE")],
+            [mk_svc_btn("JOCKER15M"), mk_svc_btn("EXPLOITS")],
+            [cur_svc_toggle],
             [p_filt_toggle_btn, p_filt_set_btn],
             *svc_specific_rows,
-            [mode_btn, accounts_btn],
             [limits_btn, boost_btn],
             [
                 {"text": f"📊 إحصائيات {svc_titles[cur_view]}", "callback_data": f"stats_view_{cur_view}"},
@@ -2843,51 +2845,26 @@ class AboodControlBot:
         )
 
     def format_accounts_menu_text(self) -> str:
-        active_acc = self.get_active_account()
         c_idx = max(0, min(self.config_account_idx, len(self.accounts) - 1))
         sel_acc = self.accounts[c_idx]
         cfg = sel_acc.get("cfg", {})
         uid = str(sel_acc["uid"])
-
         is_primary = (c_idx == self.active_account_idx)
         acc_enabled = True if is_primary else bool(cfg.get("enabled", False))
         acc_demo = self.is_demo_mode if is_primary else bool(cfg.get("is_demo", True))
-
         bal_val = self.account_balance if is_primary else self.sub_ws_balances.get(uid)
         bal_txt = f"${format_money(bal_val)}" if bal_val is not None else "—"
-        conn_txt = (
-            ("متصل ✅" if self.authenticated else "غير متصل ⏳")
-            if is_primary
-            else ("متصل ✅" if self.sub_ws_auth.get(uid) else ("متوقف ⏸" if not acc_enabled else "جاري الربط ⏳"))
-        )
-
-        ba = cfg.get("base_amounts", {})
-        ms = cfg.get("mtg_steps", {})
-        mm = cfg.get("mtg_mult", {})
-        sv = cfg.get("services", {})
-
-        sv_on = [k for k, v in sv.items() if v]
-        sv_txt = " + ".join(sv_on) if sv_on else "لا يوجد"
-        lim_txt = (
-            f"🟢 (+${cfg.get('profit_limit', 50):g} / -${cfg.get('loss_limit', 50):g})"
-            if cfg.get("limits_enabled")
-            else "🔴 متوقف"
-        )
+        live_st = "مضبوطة ✅" if sel_acc.get("has_dedicated_live") else "غير مضبوطة ⚠️"
 
         return (
-            f"👥 <b>إدارة الحسابات المتعددة والإعدادات المستقلة</b>\n"
+            f"👥 <b>إدارة الحسابات</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"🔹 <b>الحساب الرئيسي:</b> <b>{html.escape(active_acc['name'])}</b> (<code>{active_acc['uid']}</code>)\n"
-            f"⚙️ <b>الحساب المعروض للضبط:</b> <b>{html.escape(sel_acc['name'])}</b> (<code>{uid}</code>)\n"
-            f"📡 <b>حالة التداول بالحساب:</b> {'🟢 مفعّل' if acc_enabled else '🔴 متوقف'} | <b>الاتصال:</b> {conn_txt}\n"
-            f"🎛 <b>الوضع:</b> {'🧪 تجريبي (Demo)' if acc_demo else '💵 حقيقي (Live) 🔥'} | <b>الرصيد:</b> <code>{bal_txt}</code>\n"
+            f"🔹 <b>الحساب المحدد:</b> <b>{html.escape(sel_acc['name'])}</b> (<code>{uid}</code>)\n"
+            f"📡 <b>حالة التشغيل:</b> {'🟢 مفعّل' if acc_enabled else '🔴 متوقف'}\n"
+            f"🎛 <b>وضع الحساب:</b> {'🧪 تجريبي (Demo)' if acc_demo else '💵 حقيقي (Live) 🔥'} | 💰 <b>الرصيد:</b> <code>{bal_txt}</code>\n"
+            f"🔑 <b>جلسة الحقيقي:</b> {live_st}\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"📋 <b>إعدادات هذا الحساب المنفصلة:</b>\n"
-            f"• <b>الخدمات المفعّلة:</b> <code>{sv_txt}</code>\n"
-            f"• <b>المبالغ الأساسية:</b> ♟<code>${ba.get('CHESS', 10):g}</code> | 📡<code>${ba.get('SIGNALS', 10):g}</code> | 🗓️<code>${ba.get('FUTURE', 10):g}</code> | 🃏<code>${ba.get('JOCKER15M', 10):g}</code> | 🕳️<code>${ba.get('EXPLOITS', 10):g}</code>\n"
-            f"• <b>التدبيلات:</b> ♟<code>{ms.get('CHESS', 4)}</code> | 📡<code>{ms.get('SIGNALS', 2)}</code> | 🗓️<code>{ms.get('FUTURE', 1)}</code> | 🃏<code>{ms.get('JOCKER15M', 1)}</code> | 🕳️<code>{ms.get('EXPLOITS', 1)}</code>\n"
-            f"• <b>المضاعف:</b> ♟<code>×{mm.get('CHESS', 2):g}</code> | 📡<code>×{mm.get('SIGNALS', 2):g}</code> | 🗓️<code>×{mm.get('FUTURE', 2):g}</code> | 🃏<code>×{mm.get('JOCKER15M', 2):g}</code> | 🕳️<code>×{mm.get('EXPLOITS', 2):g}</code>\n"
-            f"• <b>حدود الحساب:</b> {lim_txt}"
+            f"💡 <i>اختر الحساب ثم اضغط <b>«⚙️ إعداد الحساب»</b> للعودة للرئيسية وضبط خدماته وإعداداته.</i>"
         )
 
     def build_accounts_keyboard(self) -> dict:
@@ -2901,7 +2878,7 @@ class AboodControlBot:
         rows = []
         for idx, acc in enumerate(self.accounts):
             a_cfg = acc.get("cfg", {})
-            st_ic = "👑" if idx == self.active_account_idx else ("🟢" if a_cfg.get("enabled") else "🔴")
+            st_ic = "🟢" if (idx == self.active_account_idx or a_cfg.get("enabled")) else "🔴"
             sel_mark = "▶ " if idx == c_idx else ""
             m_tag = "Demo" if (self.is_demo_mode if idx == self.active_account_idx else a_cfg.get("is_demo", True)) else "Live"
             rows.append([{
@@ -2911,12 +2888,12 @@ class AboodControlBot:
 
         rows.append([
             {
-                "text": "👑 هذا هو الحساب الرئيسي" if is_primary else ("🟢 تفعيل التداول بهذا الحساب" if not acc_enabled else "⏹ إيقاف التداول بهذا الحساب"),
+                "text": "👑 الحساب الرئيسي (نشط)" if is_primary else ("▶️ تشغيل هذا الحساب" if not acc_enabled else "⏹ إيقاف هذا الحساب"),
                 "callback_data": f"cfg_acc_toggle_run_{c_idx}"
             },
             {
-                "text": "⭐ تعيين كحساب رئيسي",
-                "callback_data": f"select_acc_{c_idx}"
+                "text": "⚙️ إعداد الحساب",
+                "callback_data": f"cfg_acc_setup_home_{c_idx}"
             }
         ])
         rows.append([
@@ -2925,17 +2902,9 @@ class AboodControlBot:
                 "callback_data": f"cfg_acc_toggle_mode_{c_idx}"
             },
             {
-                "text": f"🎯 حدود الحساب: {'🟢' if cfg.get('limits_enabled') else '🔴'}",
-                "callback_data": f"cfg_acc_toggle_limits_{c_idx}"
+                "text": "⭐ تعيين كحساب رئيسي",
+                "callback_data": f"select_acc_{c_idx}"
             }
-        ])
-        rows.append([
-            {"text": "💵 مبالغ الخدمات للحساب", "callback_data": f"cfg_acc_set_amounts_{c_idx}"},
-            {"text": "🔁 تدبيلات ومضاعف الحساب", "callback_data": f"cfg_acc_set_mtg_{c_idx}"}
-        ])
-        rows.append([
-            {"text": "🧩 خدمات الحساب المفعّلة", "callback_data": f"cfg_acc_services_{c_idx}"},
-            {"text": "📈📉 حدود الربح/الخسارة", "callback_data": f"cfg_acc_set_limits_{c_idx}"}
         ])
         rows.append([
             {"text": "🔑 تحديث الديمو", "callback_data": "set_demo_auth"},
@@ -2975,6 +2944,50 @@ class AboodControlBot:
             ]
         }
 
+    def _get_target_cfg_account(self) -> dict:
+        if not self.accounts:
+            return {"name": "افتراضي", "uid": "0", "cfg": self._default_acc_settings()}
+        idx = max(0, min(getattr(self, "config_account_idx", self.active_account_idx), len(self.accounts) - 1))
+        acc = self.accounts[idx]
+        acc.setdefault("cfg", self._default_acc_settings())
+        return acc
+
+    def _sync_global_from_selected_account(self):
+        acc = self._get_target_cfg_account()
+        cfg = acc["cfg"]
+        ba = cfg.get("base_amounts", {})
+        ms = cfg.get("mtg_steps", {})
+        mm = cfg.get("mtg_mult", {})
+        sv = cfg.get("services", {})
+        self.base_amount = float(ba.get("CHESS", self.base_amount))
+        self.global_steps = int(ms.get("CHESS", self.global_steps))
+        self.future_base_amount = float(ba.get("FUTURE", self.future_base_amount))
+        self.future_mtg_steps = int(ms.get("FUTURE", self.future_mtg_steps))
+        self.future_mtg_multiplier = float(mm.get("FUTURE", self.future_mtg_multiplier))
+        self.jocker_base_amount = float(ba.get("JOCKER15M", self.jocker_base_amount))
+        self.jocker_mtg_steps = int(ms.get("JOCKER15M", self.jocker_mtg_steps))
+        self.jocker_mtg_multiplier = float(mm.get("JOCKER15M", self.jocker_mtg_multiplier))
+        self.exploit_base_amount = float(ba.get("EXPLOITS", self.exploit_base_amount))
+        self.exploit_mtg_steps = int(ms.get("EXPLOITS", self.exploit_mtg_steps))
+        self.exploit_mtg_multiplier = float(mm.get("EXPLOITS", self.exploit_mtg_multiplier))
+        for k in ("CHESS", "FUTURE", "JOCKER15M", "EXPLOITS"):
+            self.svc_enabled[k] = bool(sv.get(k, self.svc_enabled.get(k, False)))
+
+    def _update_selected_account_svc(self, svc_key: str, *, enabled: bool | None = None, amount: float | None = None, steps: int | None = None, mult: float | None = None):
+        acc = self._get_target_cfg_account()
+        cfg = acc["cfg"]
+        if enabled is not None:
+            cfg.setdefault("services", {})[svc_key] = bool(enabled)
+            self.svc_enabled[svc_key] = bool(enabled)
+        if amount is not None:
+            cfg.setdefault("base_amounts", {})[svc_key] = float(amount)
+        if steps is not None:
+            cfg.setdefault("mtg_steps", {})[svc_key] = int(steps)
+        if mult is not None:
+            cfg.setdefault("mtg_mult", {})[svc_key] = float(mult)
+        self._save_accounts_storage()
+        self._save_bot_state()
+
     def _get_acc_svc_config_snapshot(self, acc: dict, svc_key: str) -> tuple[float, int, float, bool]:
         cfg = acc.get("cfg", {})
         ba = cfg.get("base_amounts", {})
@@ -2988,90 +3001,54 @@ class AboodControlBot:
         return amt, steps, mult, on
 
     def format_dashboard_text(self) -> str:
-        if self.ui_screen == "ACC_SETTINGS":
-            return self.format_accounts_menu_text()
-
         svc_titles = {
             "CHESS": "♟ الشطرنج",
             "FUTURE": "🗓️ المستقبلية",
             "JOCKER15M": "🃏 Jocker15M",
             "EXPLOITS": "🕳️ الثغرات",
         }
-        acc = self.get_active_account()
+        acc = self._get_target_cfg_account()
+        c_idx = max(0, min(getattr(self, "config_account_idx", self.active_account_idx), len(self.accounts) - 1))
+        is_primary = (c_idx == self.active_account_idx)
+        cfg = acc.get("cfg", {})
+        uid = str(acc["uid"])
         safe_acc_name = html.escape(acc["name"])
-        acc_mode_str = "🧪 تجريبي (Demo)" if self.is_demo_mode else "💵 حقيقي (Live) 🔥"
-        bal_str = f"${format_money(self.account_balance)}" if self.account_balance is not None else "جاري الجلب..."
+
+        acc_is_demo = self.is_demo_mode if is_primary else bool(cfg.get("is_demo", True))
+        acc_mode_str = "🧪 تجريبي (Demo)" if acc_is_demo else "💵 حقيقي (Live) 🔥"
+        bal_val = self.account_balance if is_primary else self.sub_ws_balances.get(uid)
+        bal_str = f"${format_money(bal_val)}" if bal_val is not None else "جاري الجلب..."
         status_icon = "🟢 يعمل الآن" if self.is_running else "🔴 متوقف"
-        conn_icon = "متصل مستقر ✅" if self.authenticated else "جاري الاتصال ⏳"
+        conn_icon = (
+            ("متصل مستقر ✅" if self.authenticated else "جاري الاتصال ⏳")
+            if is_primary
+            else ("متصل مستقر ✅" if self.sub_ws_auth.get(uid) else ("مفعّل للتداول المتعدد 🟢" if cfg.get("enabled") else "متوقف بالحساب 🔴"))
+        )
 
-        if self.ui_screen == "SERVICE":
-            cur_view = self.selected_service_view if self.selected_service_view in svc_titles else "CHESS"
-            amt, stp, mlt, s_on = self._get_acc_svc_config_snapshot(acc, cur_view)
-            svc_on_str = "🟢 مفعّلة" if s_on else "🔴 متوقفة"
-            if cur_view == "JOCKER15M":
-                j_tot = len(self.jocker_daily_records)
-                j_w = sum(1 for r in self.jocker_daily_records if r["result"] == "WIN")
-                return (
-                    f"🃏 <b>إعدادات خدمة Jocker15M — الحساب: {safe_acc_name}</b>\n"
-                    f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"⚙️ <b>الحالة:</b> {svc_on_str} | 💵 <b>المبلغ:</b> <code>${amt:g}</code> | 🔁 <b>التدبيلات:</b> <code>{stp}</code> | ✖️ <b>المضاعف:</b> <code>×{mlt:g}</code>\n"
-                    f"⏱ <b>التأخير:</b> <code>+{self.jocker_entry_delay:g}ث</code> | 📢 <b>القناة:</b> <code>{self.jocker_chat_id}</code>\n"
-                    f"📊 <b>إحصائيات Jocker15M اليوم:</b> <code>{j_w}/{j_tot}</code>"
-                )
-            elif cur_view == "EXPLOITS":
-                e_tot = len(self.exploit_daily_records)
-                e_w = sum(1 for r in self.exploit_daily_records if r["result"] == "WIN")
-                return (
-                    f"🕳️ <b>إعدادات خدمة الثغرات — الحساب: {safe_acc_name}</b>\n"
-                    f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"⚙️ <b>الحالة:</b> {svc_on_str} | 💵 <b>المبلغ:</b> <code>${amt:g}</code> | 🔁 <b>التدبيلات:</b> <code>{stp}</code> | ✖️ <b>المضاعف:</b> <code>×{mlt:g}</code>\n"
-                    f"📢 <b>القناة:</b> <code>{self.exploit_chat_id}</code> (السوق الحقيقي فقط)\n"
-                    f"📊 <b>إحصائيات الثغرات اليوم:</b> <code>{e_w}/{e_tot}</code>"
-                )
-            elif cur_view == "FUTURE":
-                f_tot = len(self.future_daily_records)
-                f_w = sum(1 for r in self.future_daily_records if r["result"] == "WIN")
-                return (
-                    f"🗓️ <b>إعدادات خدمة المستقبلية — الحساب: {safe_acc_name}</b>\n"
-                    f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"⚙️ <b>الحالة:</b> {svc_on_str} | 💵 <b>المبلغ:</b> <code>${amt:g}</code> | 🔁 <b>التدبيلات:</b> <code>{stp}</code> | ✖️ <b>المضاعف:</b> <code>×{mlt:g}</code>\n"
-                    f"⏱ <b>التأخير:</b> <code>+{self.future_entry_delay:g}ث</code> | 📋 <b>المجدولة:</b> <code>{len(self.future_pending_queue)}</code>\n"
-                    f"📊 <b>إحصائيات المستقبلية اليوم:</b> <code>{f_w}/{f_tot}</code>"
-                )
-            else:
-                c_tot = len(self.daily_records)
-                c_w = sum(1 for r in self.daily_records if r["result"] == "WIN")
-                return (
-                    f"♟ <b>إعدادات خدمة الشطرنج — الحساب: {safe_acc_name}</b>\n"
-                    f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"⚙️ <b>الحالة:</b> {svc_on_str} | 💵 <b>المبلغ:</b> <code>${amt:g}</code> | 🔁 <b>التدبيلات:</b> <code>{stp}</code> | ✖️ <b>المضاعف:</b> <code>×{mlt:g}</code>\n"
-                    f"🔭 <b>المسح:</b> <b>{self.get_scope_label()}</b> | 👯 <b>المزدوج:</b> <code>{self.max_locked_pairs}</code> | 🎯 <b>المتزامنة:</b> <code>{self.max_concurrent_trades}</code>\n"
-                    f"📊 <b>إحصائيات الشطرنج اليوم:</b> <code>{c_w}/{c_tot}</code>"
-                )
-
-        # القائمة العامة الرئيسية: يعرض تحت كل زر خدمة إعداداتها الحالية على الحساب النشط
         chess_amt, chess_stp, chess_mlt, chess_on = self._get_acc_svc_config_snapshot(acc, "CHESS")
         fut_amt, fut_stp, fut_mlt, fut_on = self._get_acc_svc_config_snapshot(acc, "FUTURE")
         joc_amt, joc_stp, joc_mlt, joc_on = self._get_acc_svc_config_snapshot(acc, "JOCKER15M")
         exp_amt, exp_stp, exp_mlt, exp_on = self._get_acc_svc_config_snapshot(acc, "EXPLOITS")
 
+        cur_view = self.selected_service_view if self.selected_service_view in svc_titles else "CHESS"
         all_recs = self.daily_records + self.future_daily_records + self.jocker_daily_records + self.exploit_daily_records
         all_w = sum(1 for r in all_recs if r["result"] == "WIN")
         all_t = len(all_recs)
         all_rate = (all_w / all_t * 100.0) if all_t > 0 else 0.0
 
         return (
-            f"🛡️ <b>القائمة العامة — عبود تريدينج</b>\n"
+            f"🛡️ <b>لوحة التحكم الرئيسية — عبود تريدينج</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"⚙️ <b>الحالة:</b> {status_icon} | 🌐 <b>السيرفر:</b> {conn_icon}\n"
-            f"👤 <b>الحساب النشط:</b> <b>{safe_acc_name}</b> (<code>{acc['uid']}</code>) | {acc_mode_str}\n"
-            f"💰 <b>الرصيد:</b> <code>{bal_str}</code>\n"
+            f"⚙️ <b>حالة البوت:</b> {status_icon} | 🌐 <b>السيرفر:</b> {conn_icon}\n"
+            f"👤 <b>الحساب الجاري إعداده:</b> <b>{safe_acc_name}</b> (<code>{uid}</code>)\n"
+            f"🎛 <b>الوضع:</b> {acc_mode_str} | 💰 <b>الرصيد:</b> <code>{bal_str}</code>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"♟ <b>الشطرنج</b> ({'🟢' if chess_on else '🔴'}): <code>${chess_amt:g}</code> | تدبيل: <code>{chess_stp}</code> | مضاعف: <code>×{chess_mlt:g}</code>\n"
             f"🗓️ <b>المستقبلية</b> ({'🟢' if fut_on else '🔴'}): <code>${fut_amt:g}</code> | تدبيل: <code>{fut_stp}</code> | مضاعف: <code>×{fut_mlt:g}</code>\n"
             f"🃏 <b>Jocker15M</b> ({'🟢' if joc_on else '🔴'}): <code>${joc_amt:g}</code> | تدبيل: <code>{joc_stp}</code> | مضاعف: <code>×{joc_mlt:g}</code>\n"
             f"🕳️ <b>الثغرات</b> ({'🟢' if exp_on else '🔴'}): <code>${exp_amt:g}</code> | تدبيل: <code>{exp_stp}</code> | مضاعف: <code>×{exp_mlt:g}</code>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🎯 <b>الخدمة المفتوحة للضبط الآن:</b> <b>{svc_titles[cur_view]}</b>\n"
             f"📊 <b>الإحصائيات العامة اليوم:</b> <code>{all_w}/{all_t}</code> ({all_rate:.1f}%)"
         )
 
@@ -3518,14 +3495,16 @@ class AboodControlBot:
                         elif data.startswith("toggle_svc_run_"):
                             sv = data.replace("toggle_svc_run_", "")
                             if sv in self.svc_enabled:
-                                self.svc_enabled[sv] = not self.svc_enabled[sv]
-                                if self.svc_enabled[sv]:
+                                acc = self._get_target_cfg_account()
+                                cur_on = bool(acc.get("cfg", {}).get("services", {}).get(sv, self.svc_enabled[sv]))
+                                new_on = not cur_on
+                                self._update_selected_account_svc(sv, enabled=new_on)
+                                if new_on:
                                     self.is_running = True
                                     self.bot_engine_mode = sv
                                     self.selected_service_view = sv
                                     if self.limits_enabled and not self.active_trades:
                                         self.capture_start_balance_on_run()
-                                self._save_bot_state()
                         elif data.startswith("toggle_svc_payout_"):
                             sv = data.replace("toggle_svc_payout_", "")
                             if sv in self.svc_payout_filter_enabled:
@@ -3911,12 +3890,17 @@ class AboodControlBot:
                                 "reply_markup": self.build_accounts_keyboard()
                             })
                             continue
+                        elif data.startswith("cfg_acc_setup_home_"):
+                            idx = int(data.replace("cfg_acc_setup_home_", ""))
+                            if 0 <= idx < len(self.accounts):
+                                self.config_account_idx = idx
+                                self.ui_screen = "GENERAL"
+                                self.awaiting_input = None
+                                self._sync_global_from_selected_account()
                         elif data.startswith("cfg_acc_pick_"):
                             idx = int(data.replace("cfg_acc_pick_", ""))
                             if 0 <= idx < len(self.accounts):
                                 self.config_account_idx = idx
-                                self.active_account_idx = idx
-                                self._sync_active_auth_frame()
                             await self.tg_api("editMessageText", {
                                 "chat_id": ADMIN_CHAT_ID,
                                 "message_id": msg_id,
@@ -3928,17 +3912,11 @@ class AboodControlBot:
                         elif data.startswith("cfg_acc_toggle_run_"):
                             idx = int(data.replace("cfg_acc_toggle_run_", ""))
                             if 0 <= idx < len(self.accounts):
+                                self.config_account_idx = idx
                                 cfg = self.accounts[idx].setdefault("cfg", self._default_acc_settings())
                                 if idx != self.active_account_idx:
                                     cfg["enabled"] = not bool(cfg.get("enabled", False))
-                                self.active_account_idx = idx
-                                self.config_account_idx = idx
-                                self.ui_screen = "GENERAL"
-                                self.awaiting_input = None
-                                self._sync_active_auth_frame()
                                 self._save_accounts_storage()
-                                if self.ws:
-                                    await self.ws.close()
                             await self.tg_api("editMessageText", {
                                 "chat_id": ADMIN_CHAT_ID,
                                 "message_id": msg_id,
@@ -4394,6 +4372,7 @@ class AboodControlBot:
                                 val = float(text.replace("$", ""))
                                 if val >= 1:
                                     self.future_base_amount = val
+                                    self._update_selected_account_svc("FUTURE", amount=val)
                                     if self.selected_service_view == "FUTURE":
                                         self.effective_base_amount = (val + self.boost_increment) if self.in_boost_recovery else val
                                     self._save_bot_state()
@@ -4411,6 +4390,7 @@ class AboodControlBot:
                                 st = int(text)
                                 if 0 <= st <= 10:
                                     self.future_mtg_steps = st
+                                    self._update_selected_account_svc("FUTURE", steps=st)
                                     self._save_bot_state()
                                     self.awaiting_input = None
                                     f_lad = " ⬅️ ".join(f"${x}" for x in self.get_trade_ladder(source="FUTURE"))
@@ -4427,6 +4407,7 @@ class AboodControlBot:
                                 mult_val = float(clean_m)
                                 if 0.5 <= mult_val <= 10.0:
                                     self.future_mtg_multiplier = mult_val
+                                    self._update_selected_account_svc("FUTURE", mult=mult_val)
                                     self._save_bot_state()
                                     self.awaiting_input = None
                                     f_lad = " ⬅️ ".join(f"${x}" for x in self.get_trade_ladder(source="FUTURE"))
@@ -4527,6 +4508,7 @@ class AboodControlBot:
                                 val = float(text.replace("$", ""))
                                 if val >= 1:
                                     self.exploit_base_amount = val
+                                    self._update_selected_account_svc("EXPLOITS", amount=val)
                                     self._save_bot_state()
                                     self.awaiting_input = None
                                     await self.send_admin(f"✅ تم ضبط المبلغ الأساسي لخدمة <b>الثغرات</b> إلى <b>${val:g}</b>.", self.build_main_keyboard())
@@ -4537,6 +4519,7 @@ class AboodControlBot:
                                 st = int(text)
                                 if 0 <= st <= 10:
                                     self.exploit_mtg_steps = st
+                                    self._update_selected_account_svc("EXPLOITS", steps=st)
                                     self._save_bot_state()
                                     self.awaiting_input = None
                                     await self.send_admin(f"✅ تم ضبط تدبيلات <b>الثغرات</b> إلى <b>{st}</b>.", self.build_main_keyboard())
@@ -4547,6 +4530,7 @@ class AboodControlBot:
                                 mv = float(text.lower().replace("×", "").replace("x", "").strip())
                                 if 0.5 <= mv <= 10.0:
                                     self.exploit_mtg_multiplier = mv
+                                    self._update_selected_account_svc("EXPLOITS", mult=mv)
                                     self._save_bot_state()
                                     self.awaiting_input = None
                                     await self.send_admin(f"✅ تم ضبط حجم تدبيل <b>الثغرات</b> إلى <b>×{mv:g}</b>.", self.build_main_keyboard())
@@ -4572,6 +4556,7 @@ class AboodControlBot:
                                 val = float(text.replace("$", ""))
                                 if val >= 1:
                                     self.jocker_base_amount = val
+                                    self._update_selected_account_svc("JOCKER15M", amount=val)
                                     self._save_bot_state()
                                     self.awaiting_input = None
                                     await self.send_admin(f"✅ تم ضبط المبلغ الأساسي لـ <b>Jocker15M</b> إلى <b>${val:g}</b>.", self.build_main_keyboard())
@@ -4582,6 +4567,7 @@ class AboodControlBot:
                                 st = int(text)
                                 if 0 <= st <= 10:
                                     self.jocker_mtg_steps = st
+                                    self._update_selected_account_svc("JOCKER15M", steps=st)
                                     self._save_bot_state()
                                     self.awaiting_input = None
                                     await self.send_admin(f"✅ تم ضبط تدبيلات <b>Jocker15M</b> إلى <b>{st}</b>.", self.build_main_keyboard())
@@ -4592,6 +4578,7 @@ class AboodControlBot:
                                 mv = float(text.lower().replace("×", "").replace("x", "").strip())
                                 if 0.5 <= mv <= 10.0:
                                     self.jocker_mtg_multiplier = mv
+                                    self._update_selected_account_svc("JOCKER15M", mult=mv)
                                     self._save_bot_state()
                                     self.awaiting_input = None
                                     await self.send_admin(f"✅ تم ضبط حجم تدبيل <b>Jocker15M</b> إلى <b>×{mv:g}</b>.", self.build_main_keyboard())
@@ -5010,6 +4997,7 @@ class AboodControlBot:
                                 val = float(text)
                                 if val >= 1:
                                     self.base_amount = val
+                                    self._update_selected_account_svc("CHESS", amount=val)
                                     if self.in_boost_recovery:
                                         self.effective_base_amount = val + self.boost_increment
                                     else:
@@ -5043,6 +5031,7 @@ class AboodControlBot:
                                 steps = int(text)
                                 if 1 <= steps <= 12:
                                     self.global_steps = steps
+                                    self._update_selected_account_svc("CHESS", steps=steps)
                                     if self.global_step_index >= steps:
                                         self.global_step_index = 0
                                     self.awaiting_input = None
