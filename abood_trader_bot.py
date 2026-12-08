@@ -261,7 +261,7 @@ def parse_external_signal_message(text: str, now_utc3: datetime) -> dict | None:
         "entry_time_str": f"{hh:02d}:{mm:02d}:{ss:02d}",
         "entry_time_utc3_str": target_dt_utc3.strftime("%H:%M:%S"),
         "entry_epoch_utc": entry_epoch_utc,
-        "tz_label": "مصر UTC+2" if is_egypt_tz else "UTC+3"
+        "tz_label": "مصرر UTC+2" if is_egypt_tz else "UTC+3"
     }
 
 
