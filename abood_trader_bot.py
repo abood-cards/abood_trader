@@ -261,7 +261,7 @@ def parse_external_signal_message(text: str, now_utc3: datetime) -> dict | None:
         "entry_time_str": f"{hh:02d}:{mm:02d}:{ss:02d}",
         "entry_time_utc3_str": target_dt_utc3.strftime("%H:%M:%S"),
         "entry_epoch_utc": entry_epoch_utc,
-        "tz_label": "مصرر UTC+2" if is_egypt_tz else "UTC+3"
+        "tz_label": "مصر UTC+2" if is_egypt_tz else "UTC+3"
     }
 
 
@@ -710,7 +710,7 @@ class AboodControlBot:
         # "SIGNALS" -> متابعة قناة الإشارات الخارجية
         # "PULSE"   -> محرك القنص السريع المدمج (صفقة تلو الأخرى بعد إتمام التدبيلات ونشر النتيجة)
         self.bot_engine_mode = "CHESS"
-        self.pulse_base_amount = 10.0
+        self.pulse_base_amount = 1.0
         self.pulse_mtg_steps = 1  # تدبيلة واحدة افتراضيًا لسرعة الحسم وحماية الحساب
         self.pulse_mtg_multiplier = 2.0
         self.pulse_stats_date = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
@@ -734,7 +734,7 @@ class AboodControlBot:
         # ==========================================
         # إعدادات وضع الإشارات المستقبلية (FUTURE MODE — 1M & 15M)
         # ==========================================
-        self.future_base_amount = 10.0
+        self.future_base_amount = 1.0
         self.future_mtg_steps = 1  # تدبيلة واحدة افتراضيًا كما طلبت
         self.future_mtg_multiplier = 2.0
         self.future_entry_delay = 0.25
@@ -787,7 +787,7 @@ class AboodControlBot:
         }
 
         # إعدادات خدمة Jocker1M (مدة ثابتة 1M، ايدي القناة الافتراضي 2645182427، تدبيلة واحدة افتراضيًا)
-        self.jocker1m_base_amount = 10.0
+        self.jocker1m_base_amount = 1.0
         self.jocker1m_mtg_steps = 1
         self.jocker1m_mtg_multiplier = 2.0
         self.jocker1m_entry_delay = 0.25
@@ -801,7 +801,7 @@ class AboodControlBot:
         self.jocker1m_range_end_str = "08/12/2026"
 
         # إعدادات خدمة Jocker15M (مدة ثابتة 15M، زوج EURUSD، تدبيلة واحدة افتراضيًا)
-        self.jocker_base_amount = 10.0
+        self.jocker_base_amount = 1.0
         self.jocker_mtg_steps = 1
         self.jocker_mtg_multiplier = 2.0
         self.jocker_entry_delay = 0.25
@@ -813,7 +813,7 @@ class AboodControlBot:
         self.jocker_total_turnover = 0.0
 
         # إعدادات خدمة «الثغرات» (EXPLOITS — السوق الحقيقي فقط غير OTC، تتوقف عند نهاية الجلسة)
-        self.exploit_base_amount = 10.0
+        self.exploit_base_amount = 1.0
         self.exploit_mtg_steps = 1
         self.exploit_mtg_multiplier = 2.0
         self.exploit_entry_delay = 0.25
@@ -828,7 +828,7 @@ class AboodControlBot:
 
         # الإعدادات الأساسية المشتركة (الحسابات + الحدود الدقيقة + التعزيز الذكي)
         self.is_running = False
-        self.base_amount = 10.0
+        self.base_amount = 1.0
         self.martingale_enabled = True
         self.global_steps = 6
         self.pair_steps = 4
@@ -838,7 +838,7 @@ class AboodControlBot:
         # ==========================================
         # إعدادات ميزة قناة الإشارات الخارجية المستقلة (SIGNALS MODE)
         # ==========================================
-        self.sig_base_amount = 10.0
+        self.sig_base_amount = 1.0
         self.sig_mtg_steps = 2
         self.sig_mtg_multiplier = 2.0  # يمكن ضبطه إلى ×1 (مبلغ ثابت) أو ×2 أو ×3 أو أي رقم عشري
         self.sig_source_chat_id = SIGNAL_SOURCE_CHAT_ID
@@ -913,7 +913,7 @@ class AboodControlBot:
         self.boost_increment = 10.0
         self.boost_target_wins = 5
         self.boost_wins_done = 0
-        self.effective_base_amount = 10.0
+        self.effective_base_amount = 1.0
         self.in_boost_recovery = False
         self.peak_balance = None
         self.current_cycle_spent = 0.0
@@ -1418,11 +1418,12 @@ class AboodControlBot:
             "enabled": False,
             "is_demo": True,
             "base_amounts": {
-                "CHESS": 10.0,
-                "SIGNALS": 10.0,
-                "FUTURE": 10.0,
-                "JOCKER15M": 10.0,
-                "EXPLOITS": 10.0,
+                "CHESS": 1.0,
+                "SIGNALS": 1.0,
+                "FUTURE": 1.0,
+                "JOCKER15M": 1.0,
+                "JOCKER1M_1M": 1.0,
+                "EXPLOITS": 1.0,
             },
             "mtg_steps": {
                 "CHESS": 4,
@@ -6261,7 +6262,7 @@ class AboodControlBot:
                         break
 
                     # معالجة خسارة وتدبيل صفقات قناة الإشارات (SIGNALS) أو القنص السريع (PULSE) أو الإشارات المستقبلية (FUTURE)
-                    if t_source in ("SIGNALS", "PULSE", "FUTURE", "JOCKER15M"):
+                    if t_source in ("SIGNALS", "PULSE", "FUTURE", "JOCKER15M", "JOCKER1M_1M"):
                         next_g_idx = g_idx + 1
                         if next_g_idx < len(ladder) and self.is_running and self.svc_enabled.get(t_source, True):
                             mtg_start_min = (int(server_now // 60) * 60) if t_dur > 60 else next_minute
@@ -6462,10 +6463,12 @@ class AboodControlBot:
                         self.jocker1m_pending_queue.remove(j1_item)
                     if not self.is_running or self.check_and_enforce_limits():
                         break
-                    if (now_utc - j1_item["entry_epoch_utc"]) > 8.0:
+                    if (now_utc - j1_item["entry_epoch_utc"]) > 15.0:
+                        log("JOCKER1M_LATE", f"تجاهل إشارة Jocker1M متأخرة: {j1_item.get('raw_pair')} ({j1_item['entry_time_utc3_str']}")
                         continue
                     asset_1m = self.resolve_signal_asset(j1_item["base_code"], j1_item["is_otc"])
-                    if not self.is_pair_eligible(asset_1m, service_name="JOCKER1M_1M")[0]:
+                    if not self.ws or not self.authenticated:
+                        log("JOCKER1M_WARN", f"⚠️ تعذر تنفيذ {asset_1m}: اتصال WebSocket أو المصادقة غير جاهزة (ws={bool(self.ws)}, auth={self.authenticated})")
                         continue
                     sig_sym_1m = self.format_signal_symbol(asset_1m)
                     dir_line_1m = "┃ 🔴 <b>PUT DOWN 📉</b>" if j1_item["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
@@ -6480,6 +6483,7 @@ class AboodControlBot:
                     )
                     posted_uid_1m = j1_item.get("signal_uid") or self.enqueue_new_signal(j1_card)
                     exact_candle_1m = (int(j1_item["entry_epoch_utc"] // 60) * 60) + int(round(self.server_hour_shift))
+                    log("JOCKER1M_EXEC", f"🃏 تنفيذ إشارة Jocker1M على {sig_sym_1m} ({j1_item['direction'].upper()}) الساعة {j1_item['entry_time_utc3_str']}")
                     await self.open_trade(
                         asset_1m,
                         j1_item["direction"],
@@ -7002,6 +7006,12 @@ class AboodControlBot:
                 await asyncio.sleep(1)
                 continue
 
+            if self.selected_service_view == "JOCKER1M_1M" or self.svc_enabled.get("JOCKER1M_1M", False):
+                j1_pairs = list(dict.fromkeys([j.get("po_symbol") or self.resolve_signal_asset(j["base_code"], j["is_otc"]) for j in self.jocker1m_pending_queue] + [t["asset"] for t in self.active_trades if t.get("source") == "JOCKER1M_1M"]))
+                for jp in j1_pairs:
+                    if jp:
+                        await self.ensure_subscribed(jp)
+
             # في وضع الإشارات المستقبلية (FUTURE): الاشتراك المسبق في العملات القادمة خلال 3 دقائق والنشطة
             if self.selected_service_view == "FUTURE":
                 now_ep = time.time()
@@ -7354,7 +7364,7 @@ class AboodControlBot:
                             if j1_key not in self.jocker1m_recent_ids:
                                 self.jocker1m_recent_ids.add(j1_key)
                                 j1_parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
-                                if j1_parsed and j1_parsed["entry_epoch_utc"] >= (time.time() - 5.0):
+                                if j1_parsed and j1_parsed["entry_epoch_utc"] >= (time.time() - 120.0):
                                     d_line1 = "┃ 🔴 <b>PUT DOWN 📉</b>" if j1_parsed["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
                                     j1_card_now = (
                                         f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
