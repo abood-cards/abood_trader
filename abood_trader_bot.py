@@ -786,6 +786,17 @@ class AboodControlBot:
             "EXPLOITS": os.getenv("EXPLOITS_CHANNEL_NAME", "Joker Trading VIP").strip(),
         }
 
+        # ==========================================
+        # خدمة «المحلل» (تحليل أي قناة خارجية عبر إعادة توجيه الإشارة والنتائج والملصقات)
+        # ==========================================
+        self.analyzer_chat_id = ""
+        self.analyzer_signal_sample = {"text": "", "sticker_uid": None}
+        self.analyzer_win_direct_sample = {"text": "", "sticker_uid": None}
+        self.analyzer_win_mtg1_sample = {"text": "", "sticker_uid": None}
+        self.analyzer_loss_sample = {"text": "", "sticker_uid": None}
+        self.analyzer_start_str = "01/11/2026"
+        self.analyzer_end_str = "09/12/2026"
+
         # إعدادات خدمة Jocker1M (مدة ثابتة 1M، ايدي القناة الافتراضي 2645182427، تدبيلة واحدة افتراضيًا)
         self.jocker1m_base_amount = 1.0
         self.jocker1m_mtg_steps = 1
@@ -2239,6 +2250,7 @@ class AboodControlBot:
             ],
             [
                 {"text": f"🗑️ تصفير {svc_titles[cur_view]}", "callback_data": f"stats_reset_{cur_view}"},
+                {"text": "🔬 المحلل", "callback_data": "menu_analyzer"},
                 {"text": "📢 نشر التقرير بالقناة", "callback_data": "stats_publish"}
             ]
         ]
@@ -2588,6 +2600,172 @@ class AboodControlBot:
             return {"kind": "WIN_DIRECT", "sig_key": sig_key, "elapsed_mins": elapsed_mins}
 
         return None
+
+    @staticmethod
+    def _extract_msg_fingerprint(msg_obj) -> dict:
+        if not msg_obj:
+            return {"text": "", "sticker_uid": None}
+        txt = (msg_obj.get("text") or msg_obj.get("caption") or "").strip()
+        stk = msg_obj.get("sticker") or {}
+        stk_uid = stk.get("file_unique_id") or stk.get("file_id") or None
+        return {"text": txt, "sticker_uid": stk_uid}
+
+    @staticmethod
+    def _is_sig_like_text(txt: str) -> bool:
+        if not txt:
+            return False
+        u = txt.upper()
+        has_pair = bool(re.search(r'#?[A-Z]{2,6}/?[A-Z]{2,6}(?:[\s\-_]*OTC(?:P)?)?', u))
+        has_dir = ("CALL" in u or "PUT" in u or "UP" in u or "DOWN" in u)
+        return has_pair and has_dir
+
+    @classmethod
+    def _matches_sample_rule(cls, msg, sample_cfg: dict, kind: str) -> bool:
+        if not sample_cfg:
+            return False
+        s_txt = (sample_cfg.get("text") or "").strip()
+        s_stk = sample_cfg.get("sticker_uid")
+        m_txt = (getattr(msg, "raw_text", None) or "").strip()
+        m_stk_uid = None
+        if getattr(msg, "sticker", None):
+            m_stk_uid = getattr(msg.sticker, "file_unique_id", None) or getattr(msg.sticker, "id", None)
+
+        if s_stk and m_stk_uid and str(s_stk) == str(m_stk_uid):
+            return True
+
+        if s_txt and m_txt:
+            u_s = s_txt.upper()
+            u_m = m_txt.upper()
+            if kind == "SIGNAL":
+                return cls._is_sig_like_text(m_txt)
+            tokens = [tok for tok in re.findall(r'[A-Z0-9]+|[✅❌✔✖✓✗]+', u_s) if len(tok) >= 2 or tok in ("✅", "❌", "✔", "✖", "✓", "✗")]
+            if tokens:
+                return all(tok in u_m for tok in tokens)
+            return u_s in u_m or u_m in u_s
+        return False
+
+    async def run_custom_channel_analyzer(self, start_str: str, end_str: str) -> str:
+        start_dt = self._parse_dmy_date(start_str)
+        end_dt = self._parse_dmy_date(end_str)
+        if not start_dt or not end_dt:
+            return "⚠️ صيغة التاريخ غير صحيحة. استخدم الصيغة: <code>1/11/2026</code> إلى <code>9/12/2026</code>"
+
+        if start_dt > end_dt:
+            start_dt, end_dt = end_dt, start_dt
+
+        start_bound = start_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_bound = end_dt.replace(hour=23, minute=59, second=59, microsecond=0)
+
+        if not TELETHON_AVAILABLE or not (TG_API_ID and TG_API_HASH and TG_SESSION_STRING):
+            return (
+                "⚠️ <b>تحليل القنوات الخارجية يتطلب ضبط متغيرات Telethon</b> "
+                "(<code>TG_API_ID</code> / <code>TG_API_HASH</code> / <code>TG_SESSION_STRING</code>)."
+            )
+
+        raw_cid = (self.analyzer_chat_id or "").strip()
+        if not raw_cid:
+            return "⚠️ لم يتم تحديد آيدي القناة للمحلل بعد."
+
+        client = None
+        day_stats = {}
+        scanned_msgs = 0
+
+        try:
+            client = TelegramClient(StringSession(TG_SESSION_STRING), int(TG_API_ID), TG_API_HASH)
+            await client.connect()
+            if not await client.is_user_authorized():
+                return "❌ جلسة Telethon غير مصرح بها لقراءة القناة."
+
+            if raw_cid.lstrip("-").isdigit():
+                clean_num = raw_cid.replace("-100", "").lstrip("-")
+                entity = int(f"-100{clean_num}")
+            else:
+                entity = raw_cid.lstrip("@")
+
+            msgs_list = []
+            async for msg in client.iter_messages(entity, limit=8000):
+                if not msg or not msg.date:
+                    continue
+                msg_dt_utc3 = msg.date.astimezone(TZ_UTC3)
+                if msg_dt_utc3 < start_bound:
+                    break
+                if msg_dt_utc3 > end_bound:
+                    continue
+                scanned_msgs += 1
+                msgs_list.append((msg_dt_utc3, msg))
+
+            msgs_list.sort(key=lambda x: x[0])
+
+            pending_sig_day = None
+            for m_dt, msg in msgs_list:
+                d_key = m_dt.strftime("%d/%m/%Y")
+                if d_key not in day_stats:
+                    day_stats[d_key] = {"direct": 0, "mtg1": 0, "loss": 0}
+
+                if self._matches_sample_rule(msg, self.analyzer_signal_sample, "SIGNAL"):
+                    pending_sig_day = d_key
+                    continue
+
+                target_d = pending_sig_day or d_key
+
+                if self._matches_sample_rule(msg, self.analyzer_win_mtg1_sample, "MTG1"):
+                    day_stats.setdefault(target_d, {"direct": 0, "mtg1": 0, "loss": 0})["mtg1"] += 1
+                    pending_sig_day = None
+                elif self._matches_sample_rule(msg, self.analyzer_win_direct_sample, "DIRECT"):
+                    day_stats.setdefault(target_d, {"direct": 0, "mtg1": 0, "loss": 0})["direct"] += 1
+                    pending_sig_day = None
+                elif self._matches_sample_rule(msg, self.analyzer_loss_sample, "LOSS"):
+                    day_stats.setdefault(target_d, {"direct": 0, "mtg1": 0, "loss": 0})["loss"] += 1
+                    pending_sig_day = None
+
+        except Exception as e:
+            return f"⚠️ تعذر قراءة سجل القناة (<code>{html.escape(raw_cid)}</code>): <code>{html.escape(str(e))}</code>"
+        finally:
+            if client:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+
+        day_stats = {k: v for k, v in day_stats.items() if (v["direct"] + v["mtg1"] + v["loss"]) > 0}
+        if not day_stats:
+            return (
+                f"🔬 <b>نتيجة المحلل للقناة <code>{html.escape(raw_cid)}</code></b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"📅 <b>الفترة:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code> ⬅️ <code>{end_dt.strftime('%d/%m/%Y')}</code>\n"
+                f"ℹ️ لم يتم العثور على صفقات مطابقة للعينات المحددة ضمن هذه الفترة (تم فحص {scanned_msgs} رسالة)."
+            )
+
+        sorted_days = sorted(day_stats.keys(), key=lambda d_s: datetime.strptime(d_s, "%d/%m/%Y"))
+        tot_direct = sum(day_stats[d]["direct"] for d in sorted_days)
+        tot_mtg1 = sum(day_stats[d]["mtg1"] for d in sorted_days)
+        tot_wins = tot_direct + tot_mtg1
+        tot_loss = sum(day_stats[d]["loss"] for d in sorted_days)
+        tot_all = tot_wins + tot_loss
+        win_pct = (tot_wins / tot_all * 100.0) if tot_all > 0 else 0.0
+
+        day_lines = []
+        for d_s in sorted_days:
+            dd = day_stats[d_s]["direct"]
+            dm = day_stats[d_s]["mtg1"]
+            dw = dd + dm
+            dl = day_stats[d_s]["loss"]
+            day_lines.append(
+                f"• <code>{d_s}</code>: 🟢 ربح <b>{dw}</b> (مباشر: <b>{dd}</b> | تدبيلة 1: <b>{dm}</b>) | 🔴 خسارة <b>{dl}</b>"
+            )
+
+        return (
+            f"🔬 <b>تقرير المحلل للقناة <code>{html.escape(raw_cid)}</code></b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"📅 <b>الفترة:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code> ⬅️ <code>{end_dt.strftime('%d/%m/%Y')}</code>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🗓️ <b>التفصيل اليومي:</b>\n" + "\n".join(day_lines) + "\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"📈 <b>الإجمالي الكلي للفترة:</b>\n"
+            f"• 🟢 إجمالي الرابحة: <b>{tot_wins}</b> (مباشرة: <b>{tot_direct}</b> | تدبيلة 1: <b>{tot_mtg1}</b>)\n"
+            f"• 🔴 إجمالي الخاسرة: <b>{tot_loss}</b>\n"
+            f"• 📊 مجموع الصفقات: <b>{tot_all}</b> (نسبة النجاح: <b>{win_pct:.1f}%</b>)"
+        )
 
     async def analyze_jocker1m_channel_period(self, start_str: str, end_str: str) -> str:
         start_dt = self._parse_dmy_date(start_str)
@@ -3829,6 +4007,13 @@ class AboodControlBot:
                                 lns1 = [f"{i}. <code>{x['entry_time_utc3_str']}</code> | <b>{x['raw_pair']}</b> (1M) | {'🟢 CALL' if x['direction']=='call' else '🔴 PUT'}" for i, x in enumerate(sq1, start=1)]
                                 await self.send_admin("📋 <b>صفقات Jocker1M المجدولة:</b>\n" + "\n".join(lns1))
                             continue
+                        elif data == "menu_analyzer":
+                            self.awaiting_input = "ANALYZER_CHAT_ID"
+                            await self.send_admin(
+                                "🔬 <b>خدمة المحلل — الخطوة 1 من 5:</b>\n"
+                                "أرسل الآن <b>آيدي القناة</b> التي تريد تحليلها (سواء بـ <code>-100</code> أو بدونه):"
+                            )
+                            continue
                         elif data == "jocker1m_analyze_period":
                             self.awaiting_input = "JOCKER1M_ANALYZE_START"
                             await self.send_admin(f"🃏 <b>تحليل صفقات قناة Jocker1M (1 دقيقة)</b>\n📢 القناة: <code>{self.jocker1m_chat_id}</code>\n📅 أرسل الآن <b>تاريخ البداية</b> (مثال: <code>1/11/2026</code>):")
@@ -4524,6 +4709,79 @@ class AboodControlBot:
                                     f"📢 <b>القناة:</b> {ch_title}\n"
                                     f"🔢 <b>الآيدي:</b> <code>{ch_id}</code>"
                                 )
+                            continue
+
+                        if self.awaiting_input == "ANALYZER_CHAT_ID" and text:
+                            raw_in = text.strip()
+                            if raw_in.lstrip("-").isdigit():
+                                clean_n = raw_in.replace("-100", "").lstrip("-")
+                                self.analyzer_chat_id = f"-100{clean_n}"
+                            else:
+                                self.analyzer_chat_id = raw_in
+                            self.awaiting_input = "ANALYZER_FWD_SIGNAL"
+                            await self.send_admin(
+                                f"✅ تم تحديد القناة: <code>{html.escape(self.analyzer_chat_id)}</code>\n\n"
+                                f"🔬 <b>الخطوة 2 من 5:</b> قم الآن بـ <b>إعادة توجيه (Forward) رسالة الإشارة</b> من القناة إلى هنا:"
+                            )
+                            continue
+
+                        elif self.awaiting_input == "ANALYZER_FWD_SIGNAL":
+                            self.analyzer_signal_sample = self._extract_msg_fingerprint(msg)
+                            self.awaiting_input = "ANALYZER_FWD_WIN_DIRECT"
+                            await self.send_admin(
+                                "✅ تم حفظ نموذج <b>رسالة الإشارة</b>.\n\n"
+                                "🔬 <b>الخطوة 3 من 5:</b> قم بـ <b>إعادة توجيه ملصق أو رسالة الإشارة الرابحة من أول دخول (مباشر)</b>:"
+                            )
+                            continue
+
+                        elif self.awaiting_input == "ANALYZER_FWD_WIN_DIRECT":
+                            self.analyzer_win_direct_sample = self._extract_msg_fingerprint(msg)
+                            self.awaiting_input = "ANALYZER_FWD_WIN_MTG1"
+                            await self.send_admin(
+                                "✅ تم حفظ نموذج <b>الرابحة من أول دخول</b>.\n\n"
+                                "🔬 <b>الخطوة 4 من 5:</b> قم بـ <b>إعادة توجيه ملصق أو رسالة الإشارة الرابحة من التدبيلة الأولى فقط</b>:"
+                            )
+                            continue
+
+                        elif self.awaiting_input == "ANALYZER_FWD_WIN_MTG1":
+                            self.analyzer_win_mtg1_sample = self._extract_msg_fingerprint(msg)
+                            self.awaiting_input = "ANALYZER_FWD_LOSS"
+                            await self.send_admin(
+                                "✅ تم حفظ نموذج <b>الرابحة من التدبيلة الأولى</b>.\n\n"
+                                "🔬 <b>الخطوة 5 من 5:</b> قم بـ <b>إعادة توجيه ملصق أو رسالة الصفقة الخاسرة</b>:"
+                            )
+                            continue
+
+                        elif self.awaiting_input == "ANALYZER_FWD_LOSS":
+                            self.analyzer_loss_sample = self._extract_msg_fingerprint(msg)
+                            self.awaiting_input = "ANALYZER_DATE_START"
+                            await self.send_admin(
+                                "✅ تم حفظ نموذج <b>الصفقة الخاسرة</b>.\n\n"
+                                "📅 أرسل الآن <b>تاريخ البداية</b> للتحليل (مثال: <code>1/11/2026</code>):"
+                            )
+                            continue
+
+                        elif self.awaiting_input == "ANALYZER_DATE_START" and text:
+                            if self._parse_dmy_date(text):
+                                self.analyzer_start_str = text.strip()
+                                self.awaiting_input = "ANALYZER_DATE_END"
+                                await self.send_admin(
+                                    f"✅ تاريخ البداية: <code>{self.analyzer_start_str}</code>\n"
+                                    f"📅 أرسل الآن <b>تاريخ النهاية</b> (مثال: <code>9/12/2026</code>):"
+                                )
+                            else:
+                                await self.send_admin("⚠️ صيغة التاريخ غير صحيحة. أرسل مثل: <code>1/11/2026</code>")
+                            continue
+
+                        elif self.awaiting_input == "ANALYZER_DATE_END" and text:
+                            if self._parse_dmy_date(text):
+                                self.analyzer_end_str = text.strip()
+                                self.awaiting_input = None
+                                await self.send_admin("⏳ جاري تحليل القناة وحساب النتائج لكل يوم والإجمالي...")
+                                rep_an = await self.run_custom_channel_analyzer(self.analyzer_start_str, self.analyzer_end_str)
+                                await self.send_admin(rep_an, self.build_main_keyboard())
+                            else:
+                                await self.send_admin("⚠️ صيغة التاريخ غير صحيحة. أرسل مثل: <code>9/12/2026</code>")
                             continue
 
                         if not text:
