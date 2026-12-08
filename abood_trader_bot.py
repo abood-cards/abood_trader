@@ -5983,7 +5983,7 @@ class AboodControlBot:
                 f"╰━━━━━━━━━━━━━━━╯"
             )
             signal_uid = self.enqueue_new_signal(cont_msg)
-        elif p_idx == 0 and not is_draw_retry and trade_source not in ("PULSE", "FUTURE", "JOCKER15M"):
+        elif p_idx == 0 and not is_draw_retry and trade_source not in ("PULSE", "FUTURE", "JOCKER15M", "JOCKER1M_1M"):
             confirm_msg = (
                 f"🚀 <b>تم تأكيد الدخول في الصفقة ✅</b>\n"
                 f"🏛 <code>{sig_sym}</code> | {dir_text}"
@@ -6112,7 +6112,7 @@ class AboodControlBot:
 
     async def precision_entry_watcher(self):
         while True:
-            if not self.is_running or (not self.locked_candidates and not self.active_trades and not self.sig_pending_queue and not self.pulse_pending_signal and not self.future_pending_queue and not self.jocker_pending_queue):
+            if not self.is_running or (not self.locked_candidates and not self.active_trades and not self.sig_pending_queue and not self.pulse_pending_signal and not self.future_pending_queue and not self.jocker1m_pending_queue and not self.jocker_pending_queue and not self.exploit_pending_queue):
                 await asyncio.sleep(0.02)
                 continue
 
@@ -6463,7 +6463,7 @@ class AboodControlBot:
                         self.jocker1m_pending_queue.remove(j1_item)
                     if not self.is_running or self.check_and_enforce_limits():
                         break
-                    if (now_utc - j1_item["entry_epoch_utc"]) > 15.0:
+                    if (now_utc - j1_item["entry_epoch_utc"]) > 90.0:
                         log("JOCKER1M_LATE", f"تجاهل إشارة Jocker1M متأخرة: {j1_item.get('raw_pair')} ({j1_item['entry_time_utc3_str']}")
                         continue
                     asset_1m = self.resolve_signal_asset(j1_item["base_code"], j1_item["is_otc"])
@@ -6482,8 +6482,9 @@ class AboodControlBot:
                         "╰━━━━━━━━━━━━━━━╯"
                     )
                     posted_uid_1m = j1_item.get("signal_uid") or self.enqueue_new_signal(j1_card)
-                    exact_candle_1m = (int(j1_item["entry_epoch_utc"] // 60) * 60) + int(round(self.server_hour_shift))
-                    log("JOCKER1M_EXEC", f"🃏 تنفيذ إشارة Jocker1M على {sig_sym_1m} ({j1_item['direction'].upper()}) الساعة {j1_item['entry_time_utc3_str']}")
+                    now_srv_now = self.get_server_now()
+                    exact_candle_1m = (int(now_srv_now // 60) * 60)
+                    log("JOCKER1M_EXEC", f"🃏 تنفيذ إشارة Jocker1M على {sig_sym_1m} ({j1_item['direction'].upper()}) الساعة {j1_item['entry_time_utc3_str']} | بمبلغ ${self.get_current_entry_base(source='JOCKER1M_1M'):g}")
                     await self.open_trade(
                         asset_1m,
                         j1_item["direction"],
