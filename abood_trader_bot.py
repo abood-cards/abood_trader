@@ -7211,6 +7211,73 @@ class AboodControlBot:
     # ==========================================
     # محرك القنص السريع المدمج (PULSE ENGINE — M1 Quick Sniper)
     # ==========================================
+    async def future_three_daily_watcher_loop(self):
+        if not TELETHON_AVAILABLE or not (TG_API_ID and TG_API_HASH and TG_SESSION_STRING):
+            return
+
+        while True:
+            await asyncio.sleep(60)
+            now_utc3 = datetime.now(tz=TZ_UTC3)
+            today_str = now_utc3.strftime("%Y-%m-%d")
+            if self.future_last_auto_digest_date == today_str:
+                continue
+            if not self._is_real_market_open_day(now_utc3):
+                continue
+
+            client = None
+            try:
+                client = TelegramClient(StringSession(TG_SESSION_STRING), int(TG_API_ID), TG_API_HASH)
+                await client.connect()
+                if not await client.is_user_authorized():
+                    continue
+
+                raw_cid = self.future_channel_id.strip()
+                entity = int(f"-100{raw_cid.replace('-100', '').lstrip('-')}") if raw_cid.lstrip("-").isdigit() else raw_cid.lstrip("@")
+
+                collected = []
+                seen_cats = set()
+                async for msg in client.iter_messages(entity, limit=80):
+                    if not msg or not msg.date:
+                        continue
+                    m_dt = msg.date.astimezone(TZ_UTC3)
+                    if m_dt.strftime("%Y-%m-%d") != today_str:
+                        if m_dt < now_utc3.replace(hour=0, minute=0, second=0, microsecond=0):
+                            break
+                        continue
+                    txt = (msg.raw_text or "").strip()
+                    if not self._is_target_future_three_msg(txt):
+                        continue
+                    u_txt = txt.upper()
+                    if "EURUSD" in u_txt and "1M" in u_txt:
+                        cat_k = "EURUSD_1M"
+                    elif "EURGBP" in u_txt and "1M" in u_txt:
+                        cat_k = "EURGBP_1M"
+                    elif "USDJPY" in u_txt and "15M" in u_txt:
+                        cat_k = "USDJPY_15M"
+                    else:
+                        continue
+                    if cat_k not in seen_cats:
+                        seen_cats.add(cat_k)
+                        collected.append(txt)
+
+                if len(seen_cats) == 3 and CHANNEL_ID and "ضع_" not in str(CHANNEL_ID):
+                    self.future_last_auto_digest_date = today_str
+                    digest_body = "\n\n━━━━━━━━━━━━━━━\n\n".join(reversed(collected))
+                    await self.send_channel(
+                        f"🗓️ <b>إشارات المستقبلية اليومية (السوق المفتوح)</b>\n"
+                        f"📅 <code>{now_utc3.strftime('%d/%m/%Y')}</code> [UTC+3]\n\n"
+                        f"{digest_body}"
+                    )
+                    log("FUTURE_3_AUTO", f"تم إرسال الرسائل الثلاث اليومية للقناة ليوم {today_str} ✅")
+            except Exception:
+                pass
+            finally:
+                if client:
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+
     async def run(self):
         headers = {
             "Origin": "https://pocketoption.com",
