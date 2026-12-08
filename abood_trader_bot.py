@@ -687,24 +687,21 @@ class AboodControlBot:
         self.svc_enabled = {
             "CHESS": True,
             "SIGNALS": False,
-            "PULSE": False,
-            "FUTURE": False,
+                        "FUTURE": False,
             "JOCKER15M": False,
             "EXPLOITS": False,
         }
         self.svc_payout_filter_enabled = {
             "CHESS": True,
             "SIGNALS": False,
-            "PULSE": True,
-            "FUTURE": False,
+                        "FUTURE": False,
             "JOCKER15M": False,
             "EXPLOITS": True,
         }
         self.svc_min_payout = {
             "CHESS": 90,
             "SIGNALS": 80,
-            "PULSE": 90,
-            "FUTURE": 80,
+                        "FUTURE": 80,
             "JOCKER15M": 80,
             "EXPLOITS": 85,
         }
@@ -2003,21 +2000,6 @@ class AboodControlBot:
                     {"text": "🗑️ مسح الجدول المجدول", "callback_data": "future_clear_queue"}
                 ]
             ]
-        elif cur_view == "PULSE":
-            pmult_lbl = f"×{self.pulse_mtg_multiplier:g}" + (" (ثابت)" if self.pulse_mtg_multiplier == 1 else "")
-            svc_specific_rows = [
-                [
-                    {"text": f"💵 الأساسي (${self.pulse_base_amount:g})", "callback_data": "set_pulse_amount"},
-                    {"text": f"🔁 التدبيلات ({self.pulse_mtg_steps})", "callback_data": "set_pulse_steps"}
-                ],
-                [
-                    {"text": f"✖️ حجم التدبيل ({pmult_lbl})", "callback_data": "set_pulse_mult"},
-                    {"text": "🎛 المؤشرات والقوة", "callback_data": "menu_pulse_settings"}
-                ],
-                [
-                    {"text": f"⏱ التأخير (+{self.pulse_entry_extra_delay:g}ث)", "callback_data": "set_pulse_delay"}
-                ]
-            ]
         elif cur_view == "SIGNALS":
             mult_lbl = f"×{self.sig_mtg_multiplier:g}" + (" (ثابت)" if self.sig_mtg_multiplier == 1 else "")
             svc_specific_rows = [
@@ -2077,10 +2059,9 @@ class AboodControlBot:
         rows = [
             [toggle_btn, {"text": "📡 تحديث الحالة", "callback_data": "cmd_status"}],
             [mk_svc_btn("CHESS"), mk_svc_btn("SIGNALS")],
-            [mk_svc_btn("PULSE"), mk_svc_btn("FUTURE")],
-            [mk_svc_btn("JOCKER15M"), mk_svc_btn("EXPLOITS")],
-            [cur_svc_toggle],
-            [p_filt_toggle_btn, p_filt_set_btn],
+            [mk_svc_btn("FUTURE"), mk_svc_btn("JOCKER15M")],
+            [mk_svc_btn("EXPLOITS"), cur_svc_toggle],
+                        [p_filt_toggle_btn, p_filt_set_btn],
             *svc_specific_rows,
             [mode_btn, {"text": "👤 إدارة الحسابات", "callback_data": "menu_accounts"}],
             [limits_btn, {"text": "⚙️ ضبط الحدود", "callback_data": "menu_limits"}],
@@ -2098,44 +2079,6 @@ class AboodControlBot:
             ]
         ]
         return {"inline_keyboard": rows}
-
-    def build_pulse_settings_keyboard(self) -> dict:
-        str_map = {"MEDIUM": "متوسط", "HIGH": "قوي (موصى به)", "ULTRA": "فائق الصرامة"}
-        cur_s = str_map.get(self.pulse_strength_level, self.pulse_strength_level)
-        return {
-            "inline_keyboard": [
-                [{"text": f"💪 مستوى القوة الحالي: {cur_s} (اضغط للتبديل) 🔄", "callback_data": "pulse_cycle_strength"}],
-                [
-                    {"text": f"📉 RSI14 ({self.pulse_rsi_14_os:g}/{self.pulse_rsi_14_ob:g})", "callback_data": "set_pulse_rsi14"},
-                    {"text": f"⚡ RSI7 ({self.pulse_rsi_7_os:g}/{self.pulse_rsi_7_ob:g})", "callback_data": "set_pulse_rsi7"}
-                ],
-                [
-                    {"text": f"📈 بولينجر ({int(self.pulse_bb_zone * 100)}%)", "callback_data": "set_pulse_bb"},
-                    {"text": f"🎛 ستوكاستيك ({self.pulse_stoch_os:g}/{self.pulse_stoch_ob:g})", "callback_data": "set_pulse_stoch"}
-                ],
-                [
-                    {"text": f"🕯️ جسم الشمعة (≥{int(self.pulse_min_body_ratio * 100)}%)", "callback_data": "set_pulse_body"},
-                    {"text": f"⏱ تأخير الدخول (+{self.pulse_entry_extra_delay:g}ث)", "callback_data": "set_pulse_delay"}
-                ],
-                [{"text": "🔙 رجوع للوحة القنص السريع", "callback_data": "cmd_status"}]
-            ]
-        }
-
-    def format_pulse_settings_text(self) -> str:
-        str_names = {"MEDIUM": "⚖️ متوسط", "HIGH": "💪 قوي (المضبوط حاليًا)", "ULTRA": "🔥 فائق الصرامة"}
-        s_txt = str_names.get(self.pulse_strength_level, self.pulse_strength_level)
-        return (
-            f"🎛 <b>إعدادات المؤشرات والقوة — القنص السريع (Pulse)</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"💪 <b>مستوى القوة:</b> <b>{s_txt}</b>\n"
-            f"📉 <b>مؤشر RSI (14):</b> بيع ≥ <code>{self.pulse_rsi_14_ob:g}</code> | شراء ≤ <code>{self.pulse_rsi_14_os:g}</code>\n"
-            f"⚡ <b>مؤشر RSI السريع (7):</b> بيع ≥ <code>{self.pulse_rsi_7_ob:g}</code> | شراء ≤ <code>{self.pulse_rsi_7_os:g}</code>\n"
-            f"📈 <b>نطاق البولينجر (20, 2):</b> <code>{int(self.pulse_bb_zone * 100)}%</code> من النطاق\n"
-            f"🎛 <b>ستوكاستيك (5,3,3):</b> بيع ≥ <code>{self.pulse_stoch_ob:g}</code> | شراء ≤ <code>{self.pulse_stoch_os:g}</code>\n"
-            f"🕯️ <b>الحد الأدنى لجسم الشمعة:</b> <code>{int(self.pulse_min_body_ratio * 100)}%</code> من المدى الكلي\n"
-            f"🌊 <b>فلتر السيولة ATR (14):</b> <code>0.35x – 3.2x</code> (مفعّل تلقائيًا)\n"
-            f"⏱ <b>إزاحة تأخير الدخول:</b> <code>+{self.pulse_entry_extra_delay:g} ثانية</code> بعد بداية الدقيقة"
-        )
 
     async def ingest_future_signals_text(self, text: str):
         now_utc3 = datetime.now(tz=TZ_UTC3)
@@ -5763,45 +5706,6 @@ class AboodControlBot:
                     )
 
             # ========================================================
-            # 2.5) تنفيذ صفقة القنص السريع (PULSE) في بداية الشمعة الجديدة بالملي ثانية
-            # ========================================================
-            if self.pulse_pending_signal and self.is_running and self.svc_enabled.get("PULSE", False):
-                ps = self.pulse_pending_signal
-                trig_ep = ps.get("target_entry_epoch", ps["target_entry_srv"]) + self.pulse_entry_extra_delay
-                if now_utc >= trig_ep:
-                    self.pulse_pending_signal = None
-                    self.refresh_mode_state()
-                    if not self.check_and_enforce_limits() and not self.active_trades:
-                        # التحقق النهائي عند إغلاق الشمعة: يجب أن تكون الشمعة المغلقة ما زالت في نفس اتجاه التشبع
-                        exact_min = int(ps["target_entry_srv"])
-                        prev_m = exact_min - 60
-                        closed_c = self.candles.get(ps["asset"], {}).get(prev_m)
-                        still_valid = True
-                        if closed_c:
-                            c_col = candle_color(float(closed_c["open"]), float(closed_c["close"]))
-                            if (ps["direction"] == "put" and c_col != "GREEN") or (ps["direction"] == "call" and c_col != "RED"):
-                                still_valid = False
-
-                        if still_valid:
-                            log("PULSE_EXEC", f"⚡ تنفيذ صفقة القنص السريع {ps['asset']} في بداية الشمعة ({ps['entry_time_utc3_str']})")
-                            await self.open_trade(
-                                ps["asset"],
-                                ps["direction"],
-                                g_idx=0,
-                                p_idx=0,
-                                trade_minute=exact_min,
-                                signal_uid=ps["signal_uid"],
-                                cycle_base=self.get_current_entry_base(source="PULSE"),
-                                trade_source="PULSE"
-                            )
-                        else:
-                            log("PULSE_CANCEL", f"⚪ إلغاء قنص {ps['asset']} لانقلاب لون الشمعة في اللحظة الأخيرة")
-                            self.enqueue_signal_reply(
-                                ps["signal_uid"],
-                                f"⚪ <b>تم إلغاء الإشارة (انقلاب الشمعة قبل الإغلاق)</b>\n🏛 <code>{self.format_signal_symbol(ps['asset'])}</code>"
-                            )
-
-            # ========================================================
             # 2.8) تنفيذ الإشارات المستقبلية (FUTURE) في وقتها الدقيق (يدعم عدة صفقات في نفس اللحظة)
             # ========================================================
             if self.future_pending_queue and self.is_running and self.svc_enabled.get("FUTURE", False):
@@ -5844,7 +5748,7 @@ class AboodControlBot:
                 self.refresh_mode_state()
 
             # ========================================================
-            # 2.9) تنفيذ إشارات قناة Jocker15M (مدة ثابتة 15M، زوج EURUSD، تدبيلة واحدة)
+            # 2.9) تنفيذ إشارات قناة Jocker15M (السوق الحقيقي EURUSD فقط — منع OTC وإبلاغ أخطاء المنصة)
             # ========================================================
             if self.jocker_pending_queue and self.is_running and self.svc_enabled.get("JOCKER15M", False):
                 due_jockers = [j for j in self.jocker_pending_queue if now_utc >= (j["entry_epoch_utc"] + self.jocker_entry_delay)]
@@ -5857,27 +5761,35 @@ class AboodControlBot:
                         log("JOCKER_LATE", f"تجاهل إشارة Jocker15M متأخرة: {j_item['entry_time_utc3_str']}")
                         continue
 
-                    asset = self.resolve_signal_asset(j_item["base_code"], j_item["is_otc"])
-                    if not self.is_pair_eligible(asset, service_name="JOCKER15M")[0]:
-                        log("JOCKER_PAYOUT_SKIP", f"تجاهل إشارة Jocker15M بسبب شرط نسبة الزوج للخدمة")
+                    real_15m = j_item["base_code"] or "EURUSD"
+                    if "_OTC" in real_15m.upper() or j_item.get("is_otc"):
+                        err_15m = f"⚠️ خطأ 15M: تم رفض الدخول في <code>{real_15m}</code> لأن خدمة 15M مخصصة للسوق الحقيقي فقط وليس OTC."
+                        self.enqueue_new_signal(err_15m)
+                        await self.send_admin(err_15m)
                         continue
 
-                    sig_sym_clean = self.format_signal_symbol(asset)
+                    if self.open_assets and real_15m not in self.open_assets:
+                        err_15m = f"⚠️ خطأ 15M: السوق الحقيقي للزوج <code>{real_15m}</code> مغلق حاليًا (لن يتم الدخول في OTC)."
+                        self.enqueue_new_signal(err_15m)
+                        await self.send_admin(err_15m)
+                        continue
+
+                    sig_sym_clean = self.format_signal_symbol(real_15m)
                     dir_line = "┃ 🔴 <b>PUT DOWN 📉</b>" if j_item["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
                     j_card = (
-                        f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
-                        f"┃ 🃏 <b>Jocker15M (15M)</b>\n"
+                        "╭━━━[ 🛡 عبود تريدينج ]━╮\n"
+                        "┃ 🃏 <b>Jocker15M (15M • حقيقي)</b>\n"
                         f"┃ 🏛 <code>{sig_sym_clean}</code>\n"
                         f"┃ ⏰ Entry  <code>{j_item['entry_time_utc3_str']}</code> [UTC+3]\n"
-                        f"┃ ⏱ Expiry  M15\n"
+                        "┃ ⏱ Expiry  M15\n"
                         f"{dir_line}\n"
-                        f"╰━━━━━━━━━━━━━━━╯"
+                        "╰━━━━━━━━━━━━━━━╯"
                     )
                     posted_uid = j_item.get("signal_uid") or self.enqueue_new_signal(j_card)
                     exact_candle_start = (int(j_item["entry_epoch_utc"] // 60) * 60) + int(round(self.server_hour_shift))
                     log("JOCKER_EXEC", f"🃏 تنفيذ إشارة Jocker15M على {sig_sym_clean} الساعة {j_item['entry_time_utc3_str']}")
                     await self.open_trade(
-                        asset,
+                        real_15m,
                         j_item["direction"],
                         g_idx=0,
                         p_idx=0,
@@ -5886,36 +5798,6 @@ class AboodControlBot:
                         cycle_base=self.get_current_entry_base(source="JOCKER15M"),
                         trade_source="JOCKER15M",
                         duration_sec=900
-                    )
-                self.refresh_mode_state()
-
-            # ========================================================
-            # 2.95) تنفيذ إشارات «الثغرات» (السوق الحقيقي فقط غير OTC)
-            # ========================================================
-            if self.exploit_pending_queue and self.is_running and self.svc_enabled.get("EXPLOITS", False):
-                due_exploits = [ex for ex in self.exploit_pending_queue if now_utc >= (ex["entry_epoch_utc"] + self.exploit_entry_delay)]
-                for ex_item in due_exploits:
-                    if ex_item in self.exploit_pending_queue:
-                        self.exploit_pending_queue.remove(ex_item)
-                    if not self.is_running or self.check_and_enforce_limits():
-                        break
-                    if (now_utc - ex_item["entry_epoch_utc"]) > 8.0:
-                        continue
-                    asset = ex_item["base_code"]
-                    if "_otc" in asset.lower():
-                        continue
-                    exact_candle_start = (int(ex_item["entry_epoch_utc"] // 60) * 60) + int(round(self.server_hour_shift))
-                    log("EXPLOIT_EXEC", f"🕳️ تنفيذ صفقة ثغرة على {asset} ({ex_item['direction'].upper()}) الساعة {ex_item['entry_time_utc3_str']}")
-                    await self.open_trade(
-                        asset,
-                        ex_item["direction"],
-                        g_idx=0,
-                        p_idx=0,
-                        trade_minute=exact_candle_start,
-                        signal_uid=ex_item.get("signal_uid"),
-                        cycle_base=self.get_current_entry_base(source="EXPLOITS"),
-                        trade_source="EXPLOITS",
-                        duration_sec=int(ex_item.get("duration_sec") or 60)
                     )
                 self.refresh_mode_state()
 
@@ -6291,11 +6173,32 @@ class AboodControlBot:
                 if not matched and self.active_trades:
                     self.active_trades[-1]["entry_price"] = float(open_p)
 
+            ret_time = data.get("time")
+            if ret_time is not None and self.active_trades:
+                last_t = self.active_trades[-1]
+                req_t = int(last_t.get("duration_sec", 60))
+                if int(ret_time) != req_t:
+                    dur_err = f"⚠️ تنبيه من المنصة على <code>{order_asset}</code>: المدة المعتمدة من المنصة <code>{int(ret_time)//60}M</code> بدلاً من <code>{req_t//60}M</code>."
+                    self.enqueue_new_signal(dur_err)
+                    asyncio.create_task(self.send_admin(dur_err))
+
             log(
                 "ORDER_OK",
                 f"تأكيد السيرفر | {order_asset} | ID: {data.get('id')} | المبلغ: ${data.get('amount')} | "
                 f"سعر الفتح الفعلي: {open_p}"
             )
+            return
+
+        if event_name in ("errorOrder", "failopenOrder", "openOrderError") and isinstance(data, dict):
+            err_msg = str(data.get("message") or data.get("error") or data)
+            err_sym = str(data.get("asset") or "")
+            platform_err_card = (
+                "❌ <b>خطأ صادر من المنصة أثناء التنفيذ</b>\n"
+                f"🏛 <b>الزوج:</b> <code>{html.escape(err_sym)}</code>\n"
+                f"📌 <b>السبب:</b> <code>{html.escape(err_msg[:250])}</code>"
+            )
+            self.enqueue_new_signal(platform_err_card)
+            asyncio.create_task(self.send_admin(platform_err_card))
             return
 
         if event_name == "updateStream":
@@ -6482,15 +6385,35 @@ class AboodControlBot:
         await site.start()
         log("WEB", f"تم تشغيل خادم المراقبة على المنفذ {port} ✅")
 
+    @staticmethod
+    def _normalize_chat_id_key(raw_cid: str) -> str:
+        s = (raw_cid or "").strip()
+        if s.startswith("-100"):
+            return s[4:]
+        if s.startswith("-"):
+            return s[1:]
+        return s
+
     async def process_exploit_channel_message(self, text: str):
         if not text:
             return
         u = text.upper().strip()
 
-        if any(k in u for k in ("بدأت الجلسة", "بدء الجلسة", "بسم الله", "SESSION STARTED", "START SESSION")):
+        if any(w_k in u for w_k in ("إخلاء المسؤولية", "اخلاء المسؤولية", "تحذير المخاطر", "RISK WARNING")):
+            self.exploit_draft_signal = {}
+            self.enqueue_new_signal(
+                "🛡️ <b>تنبيه مراقبة الثغرات (تم رصد رسالة البداية/التحذير)</b>\n"
+                "📡 البوت نشط ويراقب قناة الثغرات الآن."
+            )
+            log("EXPLOIT_WARN_SEEN", "🛡️ تم رصد رسالة التحذير وإرسال إشعار المراقبة لقناة الشطرنج.")
+            return
+
+        if "بسم الله" in text:
             self.exploit_session_active = True
             self.exploit_draft_signal = {}
-            log("EXPLOIT_SESSION", "🟢 بدأت جلسة الثغرات في القناة — جاهز لالتقاط إشارات السوق الحقيقي.")
+            self.enqueue_new_signal("🟢 <b>بسم الله — بدء استقبال إشارات الثغرات (السوق الحقيقي)</b>")
+            log("EXPLOIT_BISMILLAH", "🟢 تم رصد (بسم الله) ونشرها في قناة الشطرنج.")
+            return
 
         parsed = parse_exploit_signal_step(text, datetime.now(tz=TZ_UTC3))
         if not parsed:
@@ -6502,16 +6425,18 @@ class AboodControlBot:
             self.exploit_pending_queue.clear()
             self.svc_enabled["EXPLOITS"] = False
             self.refresh_mode_state()
+            self.enqueue_new_signal(f"🛑 <b>{html.escape(text.strip()[:350])}</b>")
             log("EXPLOIT_END", "🛑 وصلت رسالة نهاية الجلسة في الثغرات — إيقاف خدمة الثغرات تلقائيًا.")
             await self.send_admin(
-                f"🛑 <b>انتهت جلسة الثغرات في القناة</b>\n"
-                f"📌 تم إيقاف تنفيذ الثغرات تلقائيًا لحين بدء جلسة جديدة.",
+                "🛑 <b>انتهت جلسة الثغرات في القناة</b>\n"
+                "📌 تم إيقاف تنفيذ الثغرات تلقائيًا لحين بدء جلسة جديدة.",
                 self.build_main_keyboard()
             )
             return
 
         if parsed.get("_otc_skipped"):
             log("EXPLOIT_OTC_SKIP", "⚪ تجاهل زوج OTC لأن خدمة الثغرات تعمل فقط على السوق الحقيقي.")
+            self.exploit_draft_signal = {}
             return
 
         if not self.svc_enabled.get("EXPLOITS", False) or not self.is_running:
@@ -6527,15 +6452,21 @@ class AboodControlBot:
                 "duration_sec": parsed.get("duration_sec") or prev_dur,
                 "entry_epoch_utc": parsed.get("entry_epoch_utc") or prev_ep,
                 "entry_time_utc3_str": parsed.get("entry_time_utc3_str") or prev_t,
-                "created_ts": time.time()
             }
+            self.enqueue_new_signal(f"🏛 <b>ثغرة — الزوج:</b> <code>{html.escape(parsed['raw_pair'])}</code>")
+
         if parsed.get("duration_sec"):
             self.exploit_draft_signal["duration_sec"] = parsed["duration_sec"]
+            self.enqueue_new_signal(f"⏱ <b>ثغرة — المدة:</b> <code>{parsed['duration_sec'] // 60}M</code>")
+
         if parsed.get("entry_epoch_utc"):
             self.exploit_draft_signal["entry_epoch_utc"] = parsed["entry_epoch_utc"]
             self.exploit_draft_signal["entry_time_utc3_str"] = parsed["entry_time_utc3_str"]
+
         if parsed.get("direction"):
             self.exploit_draft_signal["direction"] = parsed["direction"]
+            d_txt = "🔴 SELL / PUT (بيع)" if parsed["direction"] == "put" else "🟢 CALL / UP (شراء)"
+            self.enqueue_new_signal(f"🎯 <b>ثغرة — الاتجاه:</b> {d_txt}")
 
         d = self.exploit_draft_signal
         if d.get("base_code") and d.get("direction"):
@@ -6545,41 +6476,38 @@ class AboodControlBot:
                 return
 
             if self.open_assets and real_asset not in self.open_assets:
-                log("EXPLOIT_CLOSED", f"⚪ الزوج الحقيقي {real_asset} غير متاح حاليًا في السوق الحقيقي.")
+                err_txt = f"⚠️ خطأ تنفيذ ثغرة: الزوج الحقيقي <code>{real_asset}</code> غير مفتوح حاليًا على المنصة."
+                self.enqueue_new_signal(err_txt)
+                await self.send_admin(err_txt)
                 self.exploit_draft_signal = {}
                 return
 
-            now_ep = time.time()
-            ep = d.get("entry_epoch_utc") or (now_ep + 0.2)
-            t_str = d.get("entry_time_utc3_str") or datetime.now(tz=TZ_UTC3).strftime("%H:%M:%S")
             dur_s = int(d.get("duration_sec") or 60)
-
             sig_sym_clean = self.format_signal_symbol(real_asset)
             dir_line = "┃ 🔴 <b>PUT DOWN 📉</b>" if d["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
             ex_card = (
-                f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
-                f"┃ 🕳️ <b>ثغرة (سوق حقيقي • {dur_s // 60}M)</b>\n"
+                "╭━━━[ 🛡 عبود تريدينج ]━╮\n"
+                f"┃ 🕳️ <b>ثغرة (دخول فوري • {dur_s // 60}M)</b>\n"
                 f"┃ 🏛 <code>{sig_sym_clean}</code>\n"
-                f"┃ ⏰ Entry  <code>{t_str}</code> [UTC+3]\n"
                 f"┃ ⏱ Expiry  M{dur_s // 60}\n"
                 f"{dir_line}\n"
-                f"╰━━━━━━━━━━━━━━━╯"
+                "╰━━━━━━━━━━━━━━━╯"
             )
             posted_uid = self.enqueue_new_signal(ex_card)
-            self.exploit_pending_queue.append({
-                "asset": real_asset,
-                "base_code": real_asset,
-                "raw_pair": sig_sym_clean,
-                "direction": d["direction"],
-                "duration_sec": dur_s,
-                "entry_time_utc3_str": t_str,
-                "entry_epoch_utc": ep,
-                "signal_uid": posted_uid
-            })
-            self.exploit_pending_queue.sort(key=lambda x: x["entry_epoch_utc"])
             self.exploit_draft_signal = {}
-            self.refresh_mode_state()
-            log("EXPLOIT_QUEUED", f"🕳️ جدولة صفقة ثغرة على {sig_sym_clean} ({d['direction'].upper()} | {dur_s // 60}M) الساعة {t_str}")
+            exact_candle_start = (int(self.get_server_now() // 60) * 60)
+            log("EXPLOIT_INSTANT_EXEC", f"⚡ تنفيذ فوري لثغرة {sig_sym_clean} ({d['direction'].upper()} | {dur_s // 60}M) دون تأخير!")
+            await self.open_trade(
+                real_asset,
+                d["direction"],
+                g_idx=0,
+                p_idx=0,
+                trade_minute=exact_candle_start,
+                signal_uid=posted_uid,
+                cycle_base=self.get_current_entry_base(source="EXPLOITS"),
+                trade_source="EXPLOITS",
+                duration_sec=dur_s
+            )
 
     async def _refresh_service_channel_name(self, client, svc_key: str, raw_chat_id: str):
         if not client or not raw_chat_id:
@@ -6646,7 +6574,7 @@ class AboodControlBot:
                         ch_title = (getattr(chat, "title", None) or getattr(chat, "username", None) or "").strip()
 
                         target_id = self.sig_source_chat_id.strip().replace("-100", "")
-                        clean_cid = cid.replace("-100", "")
+                        clean_cid = self._normalize_chat_id_key(cid)
                         target_user = self.sig_source_username.strip().lstrip("@").lower()
 
                         is_match = False
@@ -6663,14 +6591,14 @@ class AboodControlBot:
                             ukey = f"tl_{clean_cid}_{event.id}"
                             await self.process_incoming_external_signal(txt, ukey)
 
-                        ex_target_id = self.exploit_chat_id.strip().replace("-100", "")
+                        ex_target_id = self._normalize_chat_id_key(self.exploit_chat_id)
                         if ex_target_id and clean_cid == ex_target_id:
                             if ch_title and self.svc_channel_names.get("EXPLOITS") != ch_title:
                                 self.svc_channel_names["EXPLOITS"] = ch_title
                                 self._save_bot_state()
                             await self.process_exploit_channel_message(txt)
 
-                        j_target_id = self.jocker_chat_id.strip().replace("-100", "")
+                        j_target_id = self._normalize_chat_id_key(self.jocker_chat_id)
                         if j_target_id and clean_cid == j_target_id:
                             if ch_title and self.svc_channel_names.get("JOCKER15M") != ch_title:
                                 self.svc_channel_names["JOCKER15M"] = ch_title
@@ -6716,365 +6644,6 @@ class AboodControlBot:
     # ==========================================
     # محرك القنص السريع المدمج (PULSE ENGINE — M1 Quick Sniper)
     # ==========================================
-    def apply_pulse_strength_preset(self, level: str):
-        lvl = level.upper()
-        self.pulse_strength_level = lvl
-        if lvl == "MEDIUM":
-            self.pulse_rsi_14_ob = 64.0
-            self.pulse_rsi_14_os = 36.0
-            self.pulse_rsi_7_ob = 68.0
-            self.pulse_rsi_7_os = 32.0
-            self.pulse_bb_zone = 0.70
-            self.pulse_stoch_ob = 72.0
-            self.pulse_stoch_os = 28.0
-            self.pulse_min_body_ratio = 0.28
-        elif lvl == "ULTRA":
-            self.pulse_rsi_14_ob = 71.0
-            self.pulse_rsi_14_os = 29.0
-            self.pulse_rsi_7_ob = 76.0
-            self.pulse_rsi_7_os = 24.0
-            self.pulse_bb_zone = 0.85
-            self.pulse_stoch_ob = 80.0
-            self.pulse_stoch_os = 20.0
-            self.pulse_min_body_ratio = 0.36
-        else:
-            self.pulse_strength_level = "HIGH"
-            self.pulse_rsi_14_ob = 67.5
-            self.pulse_rsi_14_os = 32.5
-            self.pulse_rsi_7_ob = 72.5
-            self.pulse_rsi_7_os = 27.5
-            self.pulse_bb_zone = 0.80
-            self.pulse_stoch_ob = 77.0
-            self.pulse_stoch_os = 23.0
-            self.pulse_min_body_ratio = 0.33
-        self._save_bot_state()
-
-    def evaluate_pulse_setup(self, asset: str) -> tuple[str | None, str]:
-        """
-        تحليل فني دقيق ومكثف للقنص السريع (M1 High-Accuracy Sniper) يعتمد على إعدادات المؤشرات والقوة المضبوطة.
-        """
-        pair_candles = self.candles.get(asset, {})
-        sorted_mins = sorted(pair_candles.keys())
-        if len(sorted_mins) < 22:
-            return None, ""
-
-        ordered = [pair_candles[m] for m in sorted_mins[-35:]]
-        closes = [float(c["close"]) for c in ordered]
-        curr_c = ordered[-1]
-        prev_c = ordered[-2]
-
-        o_p = float(curr_c["open"])
-        c_p = float(curr_c["close"])
-        h_p = float(curr_c.get("high", max(o_p, c_p)))
-        l_p = float(curr_c.get("low", min(o_p, c_p)))
-        body = abs(c_p - o_p)
-        c_range = max(h_p - l_p, body)
-
-        if body <= 0 or c_range <= 0:
-            return None, ""
-        if (body / c_range) < self.pulse_min_body_ratio:
-            return None, ""
-
-        atr_val = calc_atr(ordered, period=14)
-        if atr_val is not None and atr_val > 0:
-            if c_range < (0.35 * atr_val) or c_range > (3.2 * atr_val):
-                return None, ""
-
-        rsi_14 = calc_rsi(closes, period=14)
-        rsi_7 = calc_rsi(closes, period=7)
-        bb_val = calc_bollinger(closes, period=20, mult=2.0)
-        stoch_val = calc_stochastic(ordered, k_period=5, smooth=3)
-
-        if rsi_14 is None or bb_val is None:
-            return None, ""
-
-        lower, mid, upper = bb_val
-        half_band = upper - mid
-        if half_band <= 0:
-            return None, ""
-
-        curr_col = candle_color(o_p, c_p)
-        prev_col = candle_color(float(prev_c["open"]), float(prev_c["close"]))
-
-        # 1) فرصة بيع عالية الدقة (PUT)
-        if curr_col == "GREEN":
-            bb_pos = (c_p - mid) / half_band
-            upper_wick = h_p - max(o_p, c_p)
-            c3_col = candle_color(float(ordered[-3]["open"]), float(ordered[-3]["close"]))
-            c4_col = candle_color(float(ordered[-4]["open"]), float(ordered[-4]["close"]))
-            if prev_col == "GREEN" and c3_col == "GREEN" and c4_col == "GREEN" and upper_wick < (0.15 * body):
-                return None, ""
-
-            rsi7_ok = (rsi_7 is None) or (rsi_7 >= self.pulse_rsi_7_ob)
-            stoch_ok = (stoch_val is None) or (stoch_val >= self.pulse_stoch_ob)
-            if rsi_14 >= self.pulse_rsi_14_ob and rsi7_ok and bb_pos >= self.pulse_bb_zone and stoch_ok:
-                st_txt = f"ST:{stoch_val:.0f}" if stoch_val is not None else "BB"
-                return "put", f"RSI:{rsi_14:.0f}•{st_txt}"
-
-        # 2) فرصة شراء عالية الدقة (CALL)
-        if curr_col == "RED":
-            bb_pos = (mid - c_p) / half_band
-            lower_wick = min(o_p, c_p) - l_p
-            c3_col = candle_color(float(ordered[-3]["open"]), float(ordered[-3]["close"]))
-            c4_col = candle_color(float(ordered[-4]["open"]), float(ordered[-4]["close"]))
-            if prev_col == "RED" and c3_col == "RED" and c4_col == "RED" and lower_wick < (0.15 * body):
-                return None, ""
-
-            rsi7_ok = (rsi_7 is None) or (rsi_7 <= self.pulse_rsi_7_os)
-            stoch_ok = (stoch_val is None) or (stoch_val <= self.pulse_stoch_os)
-            if rsi_14 <= self.pulse_rsi_14_os and rsi7_ok and bb_pos >= self.pulse_bb_zone and stoch_ok:
-                st_txt = f"ST:{stoch_val:.0f}" if stoch_val is not None else "BB"
-                return "call", f"RSI:{rsi_14:.0f}•{st_txt}"
-
-        return None, ""
-
-    async def pulse_auto_hunter_loop(self):
-        """
-        حلقة القنص السريع المضبوطة على بداية الشمعة ونهايتها (دقيقة كاملة M1):
-        - لا تفتح ولا تجهز صفقة جديدة طالما هناك صفقة نشطة أو تدبيل جارٍ أو صفقة مجهزة بانتظار بداية الدقيقة.
-        - عند رصد فرصة قوية، تحدد موعد الدخول عند بداية الشمعة القادمة تماماً (xx:xx:00) وتنشرها في القناة فوراً،
-          ليقوم مراقب الدقة (0.5ms) بتنفيذها في بداية الشمعة الجديدة وإغلاقها/تدبيلها عند نهاية الدقيقة تماماً.
-        """
-        hunt_idx = 0
-        while True:
-            await asyncio.sleep(0.25)
-            if not self.is_running or not self.svc_enabled.get("PULSE", False):
-                continue
-            if not self.ws or not self.authenticated:
-                continue
-            if self.check_and_enforce_limits():
-                continue
-
-            if self.active_trades or self.pulse_pending_signal is not None:
-                continue
-
-            server_now = self.get_server_now()
-            sec_in_minute = server_now % 60.0
-
-            # الرصد في آخر 14 ثانية من الدقيقة (من الثانية 46 إلى 58.8) لقراءة إغلاق الشمعة بدقة عالية قبل فتح الشمعة الجديدة
-            if sec_in_minute < 46.0 or sec_in_minute > 58.8:
-                continue
-
-            all_pairs = list(dict.fromkeys(
-                self.assets_by_cat["CURRENCIES"] + self.assets_by_cat["CRYPTO"] + self.assets_by_cat["STOCKS"]
-            ))
-            eligible_pairs = [p for p in all_pairs if self.is_pair_eligible(p)[0]]
-            if not eligible_pairs:
-                continue
-
-            pair = eligible_pairs[hunt_idx % len(eligible_pairs)]
-            hunt_idx += 1
-
-            await self.ensure_subscribed(pair)
-            if len(self.candles.get(pair, {})) < 16 and self.ws:
-                self.req_index += 1
-                try:
-                    await self.ws.send(f'42["changeSymbol",{{"asset":"{pair}","period":60}}]')
-                    await self.ws.send(f'42["loadHistoryPeriod",{json.dumps({"asset": pair, "index": self.req_index, "time": int(server_now), "offset": 3600, "period": 60})}]')
-                except Exception:
-                    continue
-                await asyncio.sleep(0.35)
-
-            setup_dir, setup_info = self.evaluate_pulse_setup(pair)
-            if setup_dir is not None and not self.active_trades and self.pulse_pending_signal is None and self.is_running:
-                server_now = self.get_server_now()
-                # بداية الشمعة القادمة (بداية الدقيقة الجديدة تماماً)
-                next_candle_start_srv = float(((int(server_now) // 60) + 1) * 60)
-                if (next_candle_start_srv - server_now) < 0.8:
-                    continue
-
-                real_entry_ts = next_candle_start_srv - self.server_hour_shift
-                entry_time_str = datetime.fromtimestamp(real_entry_ts, tz=TZ_UTC3).strftime("%H:%M:%S")
-                sig_sym = self.format_signal_symbol(pair)
-
-                dir_line = "┃ 🔴 <b>PUT DOWN 📉</b>" if setup_dir == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
-                pulse_card = (
-                    f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
-                    f"┃ ⚡ <b>قنص سريع (Pulse • {setup_info})</b>\n"
-                    f"┃ 🏛 <code>{sig_sym}</code>\n"
-                    f"┃ ⏰ Entry  <code>{entry_time_str}</code> [UTC+3]\n"
-                    f"┃ ⏱ Expiry  M1\n"
-                    f"{dir_line}\n"
-                    f"╰━━━━━━━━━━━━━━━╯"
-                )
-                posted_uid = self.enqueue_new_signal(pulse_card)
-                now_ep = time.time()
-                next_ep = float(((int(now_ep) // 60) + 1) * 60)
-                self.pulse_pending_signal = {
-                    "asset": pair,
-                    "direction": setup_dir,
-                    "setup_info": setup_info,
-                    "target_entry_epoch": next_ep,
-                    "target_entry_srv": next_candle_start_srv,
-                    "entry_time_utc3_str": entry_time_str,
-                    "signal_uid": posted_uid
-                }
-                self.refresh_mode_state()
-                log("PULSE_LOCK", f"🎯 تجهيز قنص سريع على {sig_sym} ({setup_dir.upper()} | {setup_info}) — الدخول عند بداية الشمعة: {entry_time_str} [UTC+3]")
-
-    async def future_three_daily_watcher_loop(self):
-        """
-        يراقب الرسائل الثلاث اليومية في قناة الإشارات المستقبلية (EURUSD 1M / EURGBP-OTC 1M / USDJPY 15M)
-        في أيام السوق الحقيقي المفتوح (الإثنين - الجمعة) فقط، ويرسل ملخصها إلى القناة الخاصة (CHANNEL_ID) مرة واحدة يوميًا.
-        """
-        if not TELETHON_AVAILABLE or not (TG_API_ID and TG_API_HASH and TG_SESSION_STRING):
-            return
-
-        while True:
-            await asyncio.sleep(60)
-            now_utc3 = datetime.now(tz=TZ_UTC3)
-            today_str = now_utc3.strftime("%Y-%m-%d")
-            if self.future_last_auto_digest_date == today_str:
-                continue
-            if not self._is_real_market_open_day(now_utc3):
-                continue
-
-            client = None
-            try:
-                client = TelegramClient(StringSession(TG_SESSION_STRING), int(TG_API_ID), TG_API_HASH)
-                await client.connect()
-                if not await client.is_user_authorized():
-                    continue
-
-                raw_cid = self.future_channel_id.strip()
-                entity = int(f"-100{raw_cid.replace('-100', '').lstrip('-')}") if raw_cid.lstrip("-").isdigit() else raw_cid.lstrip("@")
-
-                collected = []
-                seen_cats = set()
-                async for msg in client.iter_messages(entity, limit=80):
-                    if not msg or not msg.date:
-                        continue
-                    m_dt = msg.date.astimezone(TZ_UTC3)
-                    if m_dt.strftime("%Y-%m-%d") != today_str:
-                        if m_dt < now_utc3.replace(hour=0, minute=0, second=0, microsecond=0):
-                            break
-                        continue
-                    txt = (msg.raw_text or "").strip()
-                    if not self._is_target_future_three_msg(txt):
-                        continue
-                    u_txt = txt.upper()
-                    if "EURUSD" in u_txt and "1M" in u_txt:
-                        cat_k = "EURUSD_1M"
-                    elif "EURGBP" in u_txt and "1M" in u_txt:
-                        cat_k = "EURGBP_1M"
-                    elif "USDJPY" in u_txt and "15M" in u_txt:
-                        cat_k = "USDJPY_15M"
-                    else:
-                        continue
-                    if cat_k not in seen_cats:
-                        seen_cats.add(cat_k)
-                        collected.append(txt)
-
-                if len(seen_cats) == 3 and CHANNEL_ID and "ضع_" not in str(CHANNEL_ID):
-                    self.future_last_auto_digest_date = today_str
-                    digest_body = "\n\n━━━━━━━━━━━━━━━\n\n".join(reversed(collected))
-                    await self.send_channel(
-                        f"🗓️ <b>إشارات المستقبلية اليومية (السوق المفتوح)</b>\n"
-                        f"📅 <code>{now_utc3.strftime('%d/%m/%Y')}</code> [UTC+3]\n\n"
-                        f"{digest_body}"
-                    )
-                    log("FUTURE_3_AUTO", f"تم إرسال الرسائل الثلاث اليومية للقناة ليوم {today_str} ✅")
-            except Exception:
-                pass
-            finally:
-                if client:
-                    try:
-                        await client.disconnect()
-                    except Exception:
-                        pass
-
-    async def run(self):
-        headers = {
-            "Origin": "https://pocketoption.com",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        }
-        await self.start_keepalive_web_server()
-
-        connector = aiohttp.TCPConnector(force_close=True)
-        async with aiohttp.ClientSession(connector=connector) as http_session:
-            self.http_session = http_session
-            asyncio.create_task(self.channel_sender_worker())
-            asyncio.create_task(self.telegram_polling_loop())
-            asyncio.create_task(self.telethon_channel_listener_loop())
-            asyncio.create_task(self.pulse_auto_hunter_loop())
-            asyncio.create_task(self.precision_entry_watcher())
-            asyncio.create_task(self.daily_midnight_stats_scheduler())
-            asyncio.create_task(self.future_three_daily_watcher_loop())
-
-            await self.send_admin(self.format_dashboard_text(), self.build_main_keyboard())
-
-            ws_params = inspect.signature(websockets.connect).parameters
-            header_key = "additional_headers" if "additional_headers" in ws_params else "extra_headers"
-
-            while True:
-                self.authenticated = False
-                self.subscribed_pairs.clear()
-                if self.mode in ("LOCKED", "IN_TRADE"):
-                    self.switch_pair_keep_global("إعادة الاتصال بالسيرفر")
-
-                ws_url = self.get_ws_url()
-                try:
-                    log("WS", f"جاري الاتصال بسيرفر السوق: {ws_url}")
-                    connect_kwargs = {
-                        header_key: headers,
-                        "ping_interval": None,
-                        "close_timeout": 5
-                    }
-                    async with websockets.connect(ws_url, **connect_kwargs) as ws:
-                        self.ws = ws
-                        log("WS", "تم فتح اتصال WebSocket بنجاح...")
-                        hb_task = asyncio.create_task(self.keepalive_heartbeat_loop(ws))
-                        scan_task = asyncio.create_task(self.scanner_rotation_loop(ws))
-
-                        async for raw_msg in ws:
-                            if isinstance(raw_msg, str):
-                                if raw_msg.startswith("0"):
-                                    await ws.send("40")
-                                elif raw_msg.startswith("40"):
-                                    await ws.send(self.auth_frame)
-                                elif raw_msg == "2":
-                                    await ws.send("3")
-                                elif raw_msg.startswith("42"):
-                                    try:
-                                        parsed = json.loads(raw_msg[2:])
-                                        if isinstance(parsed, list) and len(parsed) >= 2:
-                                            await self.handle_payload(parsed[0], parsed[1])
-                                    except Exception:
-                                        pass
-                                elif raw_msg.startswith("451-"):
-                                    try:
-                                        header = json.loads(raw_msg[4:])
-                                        if isinstance(header, list) and len(header) >= 1:
-                                            self.pending_binary_event = header[0]
-                                    except Exception:
-                                        self.pending_binary_event = None
-
-                            elif isinstance(raw_msg, bytes):
-                                event_name = self.pending_binary_event
-                                self.pending_binary_event = None
-                                if event_name:
-                                    try:
-                                        text_data = raw_msg.decode("utf-8", errors="ignore")
-                                        indices = [i for i in (text_data.find("{"), text_data.find("[")) if i != -1]
-                                        if indices:
-                                            json_start = min(indices)
-                                            data = json.loads(text_data[json_start:])
-                                            await self.handle_payload(event_name, data)
-                                    except Exception:
-                                        pass
-
-                        hb_task.cancel()
-                        scan_task.cancel()
-                        self.ws = None
-                        log("WS_CLOSE", f"أغلق السيرفر الاتصال (Code: {ws.close_code})")
-
-                except Exception as e:
-                    self.ws = None
-                    log("ERROR", f"انقطع الاتصال ({e}) — إعادة الاتصال الفورية خلال ثانية...")
-
-                await asyncio.sleep(1.5)
-
-
 if __name__ == "__main__":
     bot = AboodControlBot()
     try:
