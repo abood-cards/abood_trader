@@ -804,6 +804,13 @@ class AboodControlBot:
         # إدارة الحسابات ووضع التداول (تجريبي / حقيقي)
         self.accounts = []
         self.active_account_idx = 0
+        self.config_account_idx = 0
+        self.multi_accounts_enabled = True
+        self.sub_ws_clients = {}
+        self.sub_ws_auth = {}
+        self.sub_ws_balances = {}
+        self.sub_ws_start_bal = {}
+        self.sub_ws_active_trades = {}
         self.is_demo_mode = True
         self.auth_frame = DEFAULT_AUTH_FRAME
         self.temp_new_acc_name = ""
@@ -1300,6 +1307,43 @@ class AboodControlBot:
     # ==========================================
     # إدارة الحسابات المتعددة والتخزين
     # ==========================================
+    def _default_acc_settings(self) -> dict:
+        return {
+            "enabled": False,
+            "is_demo": True,
+            "base_amounts": {
+                "CHESS": 10.0,
+                "SIGNALS": 10.0,
+                "FUTURE": 10.0,
+                "JOCKER15M": 10.0,
+                "EXPLOITS": 10.0,
+            },
+            "mtg_steps": {
+                "CHESS": 4,
+                "SIGNALS": 2,
+                "FUTURE": 1,
+                "JOCKER15M": 1,
+                "EXPLOITS": 1,
+            },
+            "mtg_mult": {
+                "CHESS": 2.0,
+                "SIGNALS": 2.0,
+                "FUTURE": 2.0,
+                "JOCKER15M": 2.0,
+                "EXPLOITS": 2.0,
+            },
+            "services": {
+                "CHESS": True,
+                "SIGNALS": True,
+                "FUTURE": True,
+                "JOCKER15M": True,
+                "EXPLOITS": True,
+            },
+            "limits_enabled": False,
+            "profit_limit": 50.0,
+            "loss_limit": 50.0,
+        }
+
     def _normalize_account_record(self, acc: dict) -> dict:
         base_frame = acc.get("demo_auth_frame") or acc.get("live_auth_frame") or acc.get("auth_frame") or DEFAULT_AUTH_FRAME
         parsed = parse_auth_frame(base_frame) or {}
@@ -1315,13 +1359,28 @@ class AboodControlBot:
         if not live_f:
             live_f = build_auth_frame_with_mode(demo_f, False)
 
+        defaults = self._default_acc_settings()
+        saved_cfg = acc.get("cfg") if isinstance(acc.get("cfg"), dict) else {}
+        cfg = {
+            "enabled": bool(saved_cfg.get("enabled", defaults["enabled"])),
+            "is_demo": bool(saved_cfg.get("is_demo", defaults["is_demo"])),
+            "base_amounts": {**defaults["base_amounts"], **(saved_cfg.get("base_amounts") or {})},
+            "mtg_steps": {**defaults["mtg_steps"], **(saved_cfg.get("mtg_steps") or {})},
+            "mtg_mult": {**defaults["mtg_mult"], **(saved_cfg.get("mtg_mult") or {})},
+            "services": {**defaults["services"], **(saved_cfg.get("services") or {})},
+            "limits_enabled": bool(saved_cfg.get("limits_enabled", defaults["limits_enabled"])),
+            "profit_limit": float(saved_cfg.get("profit_limit", defaults["profit_limit"])),
+            "loss_limit": float(saved_cfg.get("loss_limit", defaults["loss_limit"])),
+        }
+
         return {
             "name": acc.get("name", f"حساب {uid}"),
             "uid": uid,
             "demo_auth_frame": demo_f,
             "live_auth_frame": live_f,
             "has_dedicated_live": has_dedicated_live,
-            "auth_frame": demo_f
+            "auth_frame": demo_f,
+            "cfg": cfg,
         }
 
     def _apply_env_default_frames(self):
@@ -1880,15 +1939,14 @@ class AboodControlBot:
     # ==========================================
     def build_main_keyboard(self) -> dict:
         toggle_btn = (
-            {"text": "⏹ إيقاف البوت الكلي", "callback_data": "cmd_stop"}
+            {"text": "⏹ إيقاف البوت", "callback_data": "cmd_stop"}
             if self.is_running
-            else {"text": "▶️ تشغيل البوت الكلي", "callback_data": "cmd_start"}
+            else {"text": "▶️ تشغيل البوت", "callback_data": "cmd_start"}
         )
 
         svc_titles = {
             "CHESS": "♟ الشطرنج",
             "SIGNALS": "📡 الإشارات",
-            "PULSE": "⚡ القنص",
             "FUTURE": "🗓️ المستقبلية",
             "JOCKER15M": "🃏 Jocker15M",
             "EXPLOITS": "🕳️ الثغرات",
@@ -1912,39 +1970,42 @@ class AboodControlBot:
             "callback_data": f"toggle_svc_payout_{cur_view}"
         }
         p_filt_set_btn = {
-            "text": "🎚 ضبط نسبة الخدمة",
+            "text": "🎚 تعديل النسبة",
             "callback_data": f"set_svc_payout_{cur_view}"
         }
 
         mode_btn = (
-            {"text": "🧪 الحساب: تجريبي (Demo)", "callback_data": "toggle_account_mode"}
+            {"text": "🧪 الوضع: تجريبي (Demo)", "callback_data": "toggle_account_mode"}
             if self.is_demo_mode
-            else {"text": "💵 الحساب: حقيقي (Live) 🔥", "callback_data": "toggle_account_mode"}
+            else {"text": "💵 الوضع: حقيقي (Live) 🔥", "callback_data": "toggle_account_mode"}
         )
-        limits_btn = (
-            {"text": "🎯 الحدود: مفعّل 🟢", "callback_data": "toggle_limits_master"}
-            if self.limits_enabled
-            else {"text": "🎯 الحدود: متوقف 🔴", "callback_data": "toggle_limits_master"}
-        )
-        boost_btn = (
-            {"text": "🛡️ التعزيز: مفعّل 🟢", "callback_data": "toggle_boost"}
-            if self.boost_enabled
-            else {"text": "🛡️ التعزيز: متوقف 🔴", "callback_data": "toggle_boost"}
-        )
+        active_multi_cnt = sum(1 for i, a in enumerate(self.accounts) if i == self.active_account_idx or a.get("cfg", {}).get("enabled"))
+        accounts_btn = {
+            "text": f"👥 الحسابات المتعددة ({active_multi_cnt}/{len(self.accounts)})",
+            "callback_data": "menu_accounts"
+        }
+        limits_btn = {
+            "text": f"🎯 الحدود: {'🟢' if self.limits_enabled else '🔴'}",
+            "callback_data": "menu_limits"
+        }
+        boost_btn = {
+            "text": f"🛡️ التعزيز: {'🟢' if self.boost_enabled else '🔴'}",
+            "callback_data": "menu_boost"
+        }
 
         if cur_view == "JOCKER15M":
             jmult_lbl = f"×{self.jocker_mtg_multiplier:g}" + (" (ثابت)" if self.jocker_mtg_multiplier == 1 else "")
             svc_specific_rows = [
                 [
-                    {"text": f"💵 الأساسي (${self.jocker_base_amount:g})", "callback_data": "set_jocker_amount"},
+                    {"text": f"💵 المبلغ (${self.jocker_base_amount:g})", "callback_data": "set_jocker_amount"},
                     {"text": f"🔁 التدبيلات ({self.jocker_mtg_steps})", "callback_data": "set_jocker_steps"}
                 ],
                 [
-                    {"text": f"✖️ حجم التدبيل ({jmult_lbl})", "callback_data": "set_jocker_mult"},
+                    {"text": f"✖️ المضاعف ({jmult_lbl})", "callback_data": "set_jocker_mult"},
                     {"text": f"⏱ التأخير (+{self.jocker_entry_delay:g}ث)", "callback_data": "set_jocker_delay"}
                 ],
                 [
-                    {"text": "📢 ضبط قناة Jocker15M", "callback_data": "set_jocker_chat"},
+                    {"text": "📢 قناة Jocker15M", "callback_data": "set_jocker_chat"},
                     {"text": f"📋 المجدولة ({len(self.jocker_pending_queue)})", "callback_data": "jocker_view_queue"}
                 ],
                 [
@@ -1955,126 +2016,112 @@ class AboodControlBot:
             emult_lbl = f"×{self.exploit_mtg_multiplier:g}" + (" (ثابت)" if self.exploit_mtg_multiplier == 1 else "")
             svc_specific_rows = [
                 [
-                    {"text": f"💵 الأساسي (${self.exploit_base_amount:g})", "callback_data": "set_exploit_amount"},
+                    {"text": f"💵 المبلغ (${self.exploit_base_amount:g})", "callback_data": "set_exploit_amount"},
                     {"text": f"🔁 التدبيلات ({self.exploit_mtg_steps})", "callback_data": "set_exploit_steps"}
                 ],
                 [
-                    {"text": f"✖️ حجم التدبيل ({emult_lbl})", "callback_data": "set_exploit_mult"},
-                    {"text": f"⏱ التأخير (+{self.exploit_entry_delay:g}ث)", "callback_data": "set_exploit_delay"}
-                ],
-                [
-                    {"text": "📢 ضبط قناة الثغرات", "callback_data": "set_exploit_chat"},
-                    {"text": f"📋 المجدولة ({len(self.exploit_pending_queue)})", "callback_data": "exploit_view_queue"}
+                    {"text": f"✖️ المضاعف ({emult_lbl})", "callback_data": "set_exploit_mult"},
+                    {"text": "📢 قناة الثغرات", "callback_data": "set_exploit_chat"}
                 ]
             ]
         elif cur_view == "FUTURE":
             fmult_lbl = f"×{self.future_mtg_multiplier:g}" + (" (ثابت)" if self.future_mtg_multiplier == 1 else "")
             svc_specific_rows = [
                 [
-                    {"text": "📥 تزويد/لصق المستقبلية", "callback_data": "future_add_batch"},
+                    {"text": "📥 إضافة إشارات مستقبلية", "callback_data": "future_add_batch"},
                     {"text": f"📋 المجدولة ({len(self.future_pending_queue)})", "callback_data": "future_view_queue"}
                 ],
                 [
-                    {"text": f"💵 الأساسي (${self.future_base_amount:g})", "callback_data": "set_future_amount"},
+                    {"text": f"💵 المبلغ (${self.future_base_amount:g})", "callback_data": "set_future_amount"},
                     {"text": f"🔁 التدبيلات ({self.future_mtg_steps})", "callback_data": "set_future_steps"}
                 ],
                 [
-                    {"text": f"✖️ حجم التدبيل ({fmult_lbl})", "callback_data": "set_future_mult"},
+                    {"text": f"✖️ المضاعف ({fmult_lbl})", "callback_data": "set_future_mult"},
                     {"text": f"⏱ التأخير (+{self.future_entry_delay:g}ث)", "callback_data": "set_future_delay"}
                 ],
                 [
                     {
-                        "text": f"🎯 حد الرابحة: {'🟢' if self.future_win_limit_enabled else '🔴'} (متبقي {self.future_win_remaining})",
+                        "text": f"🎯 هدف الرابحة: {'🟢' if self.future_win_limit_enabled else '🔴'} ({self.future_win_remaining}/{self.future_win_target_total})",
                         "callback_data": "toggle_future_win_limit"
                     },
                     {
-                        "text": f"🔢 هدف الرابحة ({self.future_win_target_total})",
+                        "text": "🔢 تعديل الهدف",
                         "callback_data": "set_future_win_target"
                     }
                 ],
                 [
-                    {"text": "📊 تحليل فترة من القناة", "callback_data": "future_analyze_period"},
-                    {"text": "📅 إرسال الجدول المرتب بالوقت", "callback_data": "future_send_sorted_schedule"}
-                ],
-                [
-                    {"text": "🗑️ مسح الجدول المجدول", "callback_data": "future_clear_queue"}
+                    {"text": "📊 تحليل فترة", "callback_data": "future_analyze_period"},
+                    {"text": "🗑️ مسح الجدول", "callback_data": "future_clear_queue"}
                 ]
             ]
         elif cur_view == "SIGNALS":
             mult_lbl = f"×{self.sig_mtg_multiplier:g}" + (" (ثابت)" if self.sig_mtg_multiplier == 1 else "")
             svc_specific_rows = [
                 [
-                    {"text": f"💵 الأساسي (${self.sig_base_amount:g})", "callback_data": "set_sig_amount"},
+                    {"text": f"💵 المبلغ (${self.sig_base_amount:g})", "callback_data": "set_sig_amount"},
                     {"text": f"🔁 التدبيلات ({self.sig_mtg_steps})", "callback_data": "set_sig_mtg_steps"}
                 ],
                 [
-                    {"text": f"✖️ حجم التدبيل ({mult_lbl})", "callback_data": "set_sig_mtg_mult"},
-                    {"text": "📢 قناة المصدر", "callback_data": "set_sig_source"}
+                    {"text": f"✖️ المضاعف ({mult_lbl})", "callback_data": "set_sig_mtg_mult"},
+                    {"text": "📢 قناة الإشارات", "callback_data": "set_sig_source"}
                 ]
             ]
         else:
-            strict_chess_btn = (
-                {"text": "⚔️ الشطرنج الشديد: 🟢", "callback_data": "toggle_strict_chess"}
-                if self.strict_chess_enabled
-                else {"text": "⚔️ الشطرنج الشديد: 🔴", "callback_data": "toggle_strict_chess"}
-            )
-            sixth_btn = (
-                {"text": "🕯️ الشمعة السادسة: 🟢", "callback_data": "toggle_sixth_candle"}
-                if self.sixth_candle_enabled
-                else {"text": "🕯️ الشمعة السادسة: 🔴", "callback_data": "toggle_sixth_candle"}
-            )
-            ind_master_btn = (
-                {"text": "📊 المؤشرات: 🟢", "callback_data": "toggle_indicators_master"}
-                if self.indicators_enabled
-                else {"text": "📊 المؤشرات: 🔴", "callback_data": "toggle_indicators_master"}
-            )
-            fast_btn = (
-                {"text": "⚡ السريع: 🟢", "callback_data": "toggle_fast_mode"}
-                if self.fast_mode
-                else {"text": "⚡ السريع: 🔴", "callback_data": "toggle_fast_mode"}
-            )
-            cont_btn = (
-                {"text": "🔄 المواصلة: 🟢", "callback_data": "toggle_cont"}
-                if self.continuation_enabled
-                else {"text": "🔄 المواصلة: 🔴", "callback_data": "toggle_cont"}
-            )
-            mtg_toggle_btn = (
-                {"text": "🔁 التدبيل: 🟢", "callback_data": "toggle_martingale"}
-                if self.martingale_enabled
-                else {"text": "🔁 التدبيل: 🔴", "callback_data": "toggle_martingale"}
-            )
-            dual_label = f"👯 المزدوج ({self.max_locked_pairs})"
-            trades_label = f"🎯 الصفقات ({self.max_concurrent_trades}/{self.max_locked_pairs})"
+            strict_chess_btn = {
+                "text": f"⚔️ الشطرنج الشديد: {'🟢' if self.strict_chess_enabled else '🔴'}",
+                "callback_data": "toggle_strict_chess"
+            }
+            sixth_btn = {
+                "text": f"🕯️ الشمعة السادسة: {'🟢' if self.sixth_candle_enabled else '🔴'}",
+                "callback_data": "toggle_sixth_candle"
+            }
+            ind_master_btn = {
+                "text": f"📊 المؤشرات: {'🟢' if self.indicators_enabled else '🔴'}",
+                "callback_data": "menu_indicators"
+            }
+            fast_btn = {
+                "text": f"⚡ السريع: {'🟢' if self.fast_mode else '🔴'}",
+                "callback_data": "toggle_fast_mode"
+            }
+            cont_btn = {
+                "text": f"🔄 المواصلة: {'🟢' if self.continuation_enabled else '🔴'}",
+                "callback_data": "toggle_cont"
+            }
+            mtg_toggle_btn = {
+                "text": f"🔁 التدبيل: {'🟢' if self.martingale_enabled else '🔴'}",
+                "callback_data": "toggle_martingale"
+            }
             svc_specific_rows = [
                 [strict_chess_btn, sixth_btn],
-                [{"text": f"🔭 المسح: {self.get_scope_label()}", "callback_data": "menu_scope"}],
-                [ind_master_btn, {"text": "⚙️ ضبط المؤشرات", "callback_data": "menu_indicators"}],
-                [{"text": dual_label, "callback_data": "set_dual_pairs"}, {"text": trades_label, "callback_data": "set_concurrent_trades"}],
+                [{"text": f"🔭 المسح: {self.get_scope_label()}", "callback_data": "menu_scope"}, ind_master_btn],
+                [
+                    {"text": f"👯 المزدوج ({self.max_locked_pairs})", "callback_data": "set_dual_pairs"},
+                    {"text": f"🎯 الصفقات ({self.max_concurrent_trades}/{self.max_locked_pairs})", "callback_data": "set_concurrent_trades"}
+                ],
                 [fast_btn, cont_btn],
-                [{"text": f"💵 الأساسي (${self.base_amount:g})", "callback_data": "set_amount"}, mtg_toggle_btn],
-                [{"text": f"🌐 العام ({self.global_steps})", "callback_data": "set_global_steps"}, {"text": f"🏛 الزوج ({self.pair_steps})", "callback_data": "set_pair_steps"}],
-                [{"text": f"⏱ التقديم ({self.entry_lead_seconds}ث)", "callback_data": "set_lead"}, {"text": "📤 إرسال المجدولة للقناة", "callback_data": "chess_flush_scheduled_channel"}]
+                [{"text": f"💵 المبلغ (${self.base_amount:g})", "callback_data": "set_amount"}, mtg_toggle_btn],
+                [
+                    {"text": f"🌐 العام ({self.global_steps})", "callback_data": "set_global_steps"},
+                    {"text": f"🏛 الزوج ({self.pair_steps})", "callback_data": "set_pair_steps"}
+                ],
+                [{"text": f"⏱ التقديم ({self.entry_lead_seconds}ث)", "callback_data": "set_lead"}]
             ]
 
         rows = [
-            [toggle_btn, {"text": "📡 تحديث الحالة", "callback_data": "cmd_status"}],
+            [toggle_btn, {"text": "🔄 تحديث", "callback_data": "cmd_status"}],
             [mk_svc_btn("CHESS"), mk_svc_btn("SIGNALS")],
             [mk_svc_btn("FUTURE"), mk_svc_btn("JOCKER15M")],
             [mk_svc_btn("EXPLOITS"), cur_svc_toggle],
-                        [p_filt_toggle_btn, p_filt_set_btn],
+            [p_filt_toggle_btn, p_filt_set_btn],
             *svc_specific_rows,
-            [mode_btn, {"text": "👤 إدارة الحسابات", "callback_data": "menu_accounts"}],
-            [limits_btn, {"text": "⚙️ ضبط الحدود", "callback_data": "menu_limits"}],
-            [boost_btn, {"text": "⚙️ ضبط التعزيز", "callback_data": "menu_boost"}],
+            [mode_btn, accounts_btn],
+            [limits_btn, boost_btn],
             [
                 {"text": f"📊 إحصائيات {svc_titles[cur_view]}", "callback_data": f"stats_view_{cur_view}"},
                 {"text": "🌐 الإحصائيات الشاملة", "callback_data": "stats_view_ALL"}
             ],
             [
                 {"text": f"🗑️ تصفير {svc_titles[cur_view]}", "callback_data": f"stats_reset_{cur_view}"},
-                {"text": "🗑️ تصفير عام للكل", "callback_data": "stats_reset_ALL"}
-            ],
-            [
                 {"text": "📢 نشر التقرير بالقناة", "callback_data": "stats_publish"}
             ]
         ]
@@ -2811,19 +2858,104 @@ class AboodControlBot:
             f"<i>ملاحظة: الشروط مضبوطة بدرجة متوسطة لرفع دقة الإشارات دون تفويت الفرص.</i>"
         )
 
+    def format_accounts_menu_text(self) -> str:
+        active_acc = self.get_active_account()
+        c_idx = max(0, min(self.config_account_idx, len(self.accounts) - 1))
+        sel_acc = self.accounts[c_idx]
+        cfg = sel_acc.get("cfg", {})
+        uid = str(sel_acc["uid"])
+
+        is_primary = (c_idx == self.active_account_idx)
+        acc_enabled = True if is_primary else bool(cfg.get("enabled", False))
+        acc_demo = self.is_demo_mode if is_primary else bool(cfg.get("is_demo", True))
+
+        bal_val = self.account_balance if is_primary else self.sub_ws_balances.get(uid)
+        bal_txt = f"${format_money(bal_val)}" if bal_val is not None else "—"
+        conn_txt = (
+            ("متصل ✅" if self.authenticated else "غير متصل ⏳")
+            if is_primary
+            else ("متصل ✅" if self.sub_ws_auth.get(uid) else ("متوقف ⏸" if not acc_enabled else "جاري الربط ⏳"))
+        )
+
+        ba = cfg.get("base_amounts", {})
+        ms = cfg.get("mtg_steps", {})
+        mm = cfg.get("mtg_mult", {})
+        sv = cfg.get("services", {})
+
+        sv_on = [k for k, v in sv.items() if v]
+        sv_txt = " + ".join(sv_on) if sv_on else "لا يوجد"
+        lim_txt = (
+            f"🟢 (+${cfg.get('profit_limit', 50):g} / -${cfg.get('loss_limit', 50):g})"
+            if cfg.get("limits_enabled")
+            else "🔴 متوقف"
+        )
+
+        return (
+            f"👥 <b>إدارة الحسابات المتعددة والإعدادات المستقلة</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🔹 <b>الحساب الرئيسي:</b> <b>{html.escape(active_acc['name'])}</b> (<code>{active_acc['uid']}</code>)\n"
+            f"⚙️ <b>الحساب المعروض للضبط:</b> <b>{html.escape(sel_acc['name'])}</b> (<code>{uid}</code>)\n"
+            f"📡 <b>حالة التداول بالحساب:</b> {'🟢 مفعّل' if acc_enabled else '🔴 متوقف'} | <b>الاتصال:</b> {conn_txt}\n"
+            f"🎛 <b>الوضع:</b> {'🧪 تجريبي (Demo)' if acc_demo else '💵 حقيقي (Live) 🔥'} | <b>الرصيد:</b> <code>{bal_txt}</code>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"📋 <b>إعدادات هذا الحساب المنفصلة:</b>\n"
+            f"• <b>الخدمات المفعّلة:</b> <code>{sv_txt}</code>\n"
+            f"• <b>المبالغ الأساسية:</b> ♟<code>${ba.get('CHESS', 10):g}</code> | 📡<code>${ba.get('SIGNALS', 10):g}</code> | 🗓️<code>${ba.get('FUTURE', 10):g}</code> | 🃏<code>${ba.get('JOCKER15M', 10):g}</code> | 🕳️<code>${ba.get('EXPLOITS', 10):g}</code>\n"
+            f"• <b>التدبيلات:</b> ♟<code>{ms.get('CHESS', 4)}</code> | 📡<code>{ms.get('SIGNALS', 2)}</code> | 🗓️<code>{ms.get('FUTURE', 1)}</code> | 🃏<code>{ms.get('JOCKER15M', 1)}</code> | 🕳️<code>{ms.get('EXPLOITS', 1)}</code>\n"
+            f"• <b>المضاعف:</b> ♟<code>×{mm.get('CHESS', 2):g}</code> | 📡<code>×{mm.get('SIGNALS', 2):g}</code> | 🗓️<code>×{mm.get('FUTURE', 2):g}</code> | 🃏<code>×{mm.get('JOCKER15M', 2):g}</code> | 🕳️<code>×{mm.get('EXPLOITS', 2):g}</code>\n"
+            f"• <b>حدود الحساب:</b> {lim_txt}"
+        )
+
     def build_accounts_keyboard(self) -> dict:
+        c_idx = max(0, min(self.config_account_idx, len(self.accounts) - 1))
+        sel_acc = self.accounts[c_idx]
+        cfg = sel_acc.get("cfg", {})
+        is_primary = (c_idx == self.active_account_idx)
+        acc_enabled = True if is_primary else bool(cfg.get("enabled", False))
+        acc_demo = self.is_demo_mode if is_primary else bool(cfg.get("is_demo", True))
+
         rows = []
         for idx, acc in enumerate(self.accounts):
-            prefix = "✅ " if idx == self.active_account_idx else "👤 "
-            live_tag = "Live✅" if acc.get("has_dedicated_live") else "Live⚠️"
+            a_cfg = acc.get("cfg", {})
+            st_ic = "👑" if idx == self.active_account_idx else ("🟢" if a_cfg.get("enabled") else "🔴")
+            sel_mark = "▶ " if idx == c_idx else ""
+            m_tag = "Demo" if (self.is_demo_mode if idx == self.active_account_idx else a_cfg.get("is_demo", True)) else "Live"
             rows.append([{
-                "text": f"{prefix}{acc['name']} ({acc['uid']}) [Demo✅|{live_tag}]",
-                "callback_data": f"select_acc_{idx}"
+                "text": f"{sel_mark}{st_ic} {acc['name']} ({acc['uid']}) [{m_tag}]",
+                "callback_data": f"cfg_acc_pick_{idx}"
             }])
 
         rows.append([
-            {"text": "🔑 تحديث جلسة الديمو", "callback_data": "set_demo_auth"},
-            {"text": "🔥 تحديث جلسة الحقيقي", "callback_data": "set_live_auth"}
+            {
+                "text": "👑 هذا هو الحساب الرئيسي" if is_primary else ("🟢 تفعيل التداول بهذا الحساب" if not acc_enabled else "⏹ إيقاف التداول بهذا الحساب"),
+                "callback_data": f"cfg_acc_toggle_run_{c_idx}"
+            },
+            {
+                "text": "⭐ تعيين كحساب رئيسي",
+                "callback_data": f"select_acc_{c_idx}"
+            }
+        ])
+        rows.append([
+            {
+                "text": f"🎛 وضع الحساب: {'🧪 تجريبي' if acc_demo else '💵 حقيقي 🔥'}",
+                "callback_data": f"cfg_acc_toggle_mode_{c_idx}"
+            },
+            {
+                "text": f"🎯 حدود الحساب: {'🟢' if cfg.get('limits_enabled') else '🔴'}",
+                "callback_data": f"cfg_acc_toggle_limits_{c_idx}"
+            }
+        ])
+        rows.append([
+            {"text": "💵 مبالغ الخدمات للحساب", "callback_data": f"cfg_acc_set_amounts_{c_idx}"},
+            {"text": "🔁 تدبيلات ومضاعف الحساب", "callback_data": f"cfg_acc_set_mtg_{c_idx}"}
+        ])
+        rows.append([
+            {"text": "🧩 خدمات الحساب المفعّلة", "callback_data": f"cfg_acc_services_{c_idx}"},
+            {"text": "📈📉 حدود الربح/الخسارة", "callback_data": f"cfg_acc_set_limits_{c_idx}"}
+        ])
+        rows.append([
+            {"text": "🔑 تحديث الديمو", "callback_data": "set_demo_auth"},
+            {"text": "🔥 تحديث الحقيقي", "callback_data": "set_live_auth"}
         ])
         rows.append([
             {"text": "➕ إضافة حساب جديد", "callback_data": "add_account_start"},
@@ -3986,23 +4118,166 @@ class AboodControlBot:
                             if self.ws:
                                 await self.ws.close()
                         elif data == "menu_accounts":
-                            acc = self.get_active_account()
-                            safe_acc_name = html.escape(acc["name"])
-                            live_st = "مضبوطة ✅" if acc.get("has_dedicated_live") else "غير مضبوطة ⚠️"
                             await self.tg_api("editMessageText", {
                                 "chat_id": ADMIN_CHAT_ID,
                                 "message_id": msg_id,
-                                "text": (
-                                    f"👤 <b>إدارة حسابات Pocket Option</b>\n"
-                                    f"━━━━━━━━━━━━━━━━━━━━\n"
-                                    f"🔹 <b>الحساب النشط:</b> {safe_acc_name} (<code>{acc['uid']}</code>)\n"
-                                    f"🧪 <b>جلسة الديمو:</b> مضبوطة ✅\n"
-                                    f"💵 <b>جلسة الحقيقي:</b> {live_st}\n"
-                                    f"🔹 <b>الحسابات المحفوظة:</b> <code>{len(self.accounts)}</code>"
-                                ),
+                                "text": self.format_accounts_menu_text(),
                                 "parse_mode": "HTML",
                                 "reply_markup": self.build_accounts_keyboard()
                             })
+                            continue
+                        elif data.startswith("cfg_acc_pick_"):
+                            idx = int(data.replace("cfg_acc_pick_", ""))
+                            if 0 <= idx < len(self.accounts):
+                                self.config_account_idx = idx
+                                self.active_account_idx = idx
+                                self._sync_active_auth_frame()
+                            await self.tg_api("editMessageText", {
+                                "chat_id": ADMIN_CHAT_ID,
+                                "message_id": msg_id,
+                                "text": self.format_accounts_menu_text(),
+                                "parse_mode": "HTML",
+                                "reply_markup": self.build_accounts_keyboard()
+                            })
+                            continue
+                        elif data.startswith("cfg_acc_toggle_run_"):
+                            idx = int(data.replace("cfg_acc_toggle_run_", ""))
+                            if 0 <= idx < len(self.accounts) and idx != self.active_account_idx:
+                                cfg = self.accounts[idx].setdefault("cfg", self._default_acc_settings())
+                                cfg["enabled"] = not bool(cfg.get("enabled", False))
+                                self._save_accounts_storage()
+                            await self.tg_api("editMessageText", {
+                                "chat_id": ADMIN_CHAT_ID,
+                                "message_id": msg_id,
+                                "text": self.format_accounts_menu_text(),
+                                "parse_mode": "HTML",
+                                "reply_markup": self.build_accounts_keyboard()
+                            })
+                            continue
+                        elif data.startswith("cfg_acc_toggle_mode_"):
+                            idx = int(data.replace("cfg_acc_toggle_mode_", ""))
+                            if 0 <= idx < len(self.accounts):
+                                acc = self.accounts[idx]
+                                cfg = acc.setdefault("cfg", self._default_acc_settings())
+                                cur_d = self.is_demo_mode if idx == self.active_account_idx else bool(cfg.get("is_demo", True))
+                                if cur_d and not acc.get("has_dedicated_live"):
+                                    await self.send_admin(f"⚠️ يرجى ضبط جلسة الحقيقي (Live) للحساب <b>{html.escape(acc['name'])}</b> أولاً.")
+                                else:
+                                    new_d = not cur_d
+                                    cfg["is_demo"] = new_d
+                                    if idx == self.active_account_idx:
+                                        self.is_demo_mode = new_d
+                                        self._sync_active_auth_frame()
+                                        if self.ws:
+                                            await self.ws.close()
+                                    self._save_accounts_storage()
+                            await self.tg_api("editMessageText", {
+                                "chat_id": ADMIN_CHAT_ID,
+                                "message_id": msg_id,
+                                "text": self.format_accounts_menu_text(),
+                                "parse_mode": "HTML",
+                                "reply_markup": self.build_accounts_keyboard()
+                            })
+                            continue
+                        elif data.startswith("cfg_acc_toggle_limits_"):
+                            idx = int(data.replace("cfg_acc_toggle_limits_", ""))
+                            if 0 <= idx < len(self.accounts):
+                                cfg = self.accounts[idx].setdefault("cfg", self._default_acc_settings())
+                                cfg["limits_enabled"] = not bool(cfg.get("limits_enabled", False))
+                                self._save_accounts_storage()
+                            await self.tg_api("editMessageText", {
+                                "chat_id": ADMIN_CHAT_ID,
+                                "message_id": msg_id,
+                                "text": self.format_accounts_menu_text(),
+                                "parse_mode": "HTML",
+                                "reply_markup": self.build_accounts_keyboard()
+                            })
+                            continue
+                        elif data.startswith("cfg_acc_services_"):
+                            idx = int(data.replace("cfg_acc_services_", ""))
+                            if 0 <= idx < len(self.accounts):
+                                acc = self.accounts[idx]
+                                sv = acc.setdefault("cfg", self._default_acc_settings()).setdefault("services", {})
+                                sv_kb = {
+                                    "inline_keyboard": [
+                                        [
+                                            {"text": f"♟ الشطرنج: {'🟢' if sv.get('CHESS', True) else '🔴'}", "callback_data": f"cfg_acc_sv_tog_{idx}_CHESS"},
+                                            {"text": f"📡 الإشارات: {'🟢' if sv.get('SIGNALS', True) else '🔴'}", "callback_data": f"cfg_acc_sv_tog_{idx}_SIGNALS"}
+                                        ],
+                                        [
+                                            {"text": f"🗓️ المستقبلية: {'🟢' if sv.get('FUTURE', True) else '🔴'}", "callback_data": f"cfg_acc_sv_tog_{idx}_FUTURE"},
+                                            {"text": f"🃏 Jocker15M: {'🟢' if sv.get('JOCKER15M', True) else '🔴'}", "callback_data": f"cfg_acc_sv_tog_{idx}_JOCKER15M"}
+                                        ],
+                                        [
+                                            {"text": f"🕳️ الثغرات: {'🟢' if sv.get('EXPLOITS', True) else '🔴'}", "callback_data": f"cfg_acc_sv_tog_{idx}_EXPLOITS"}
+                                        ],
+                                        [{"text": "🔙 رجوع لإدارة الحسابات", "callback_data": "menu_accounts"}]
+                                    ]
+                                }
+                                await self.tg_api("editMessageText", {
+                                    "chat_id": ADMIN_CHAT_ID,
+                                    "message_id": msg_id,
+                                    "text": f"🧩 <b>الخدمات المفعّلة للحساب: {html.escape(acc['name'])}</b>",
+                                    "parse_mode": "HTML",
+                                    "reply_markup": sv_kb
+                                })
+                            continue
+                        elif data.startswith("cfg_acc_sv_tog_"):
+                            parts = data.replace("cfg_acc_sv_tog_", "").split("_", 1)
+                            idx, sv_k = int(parts[0]), parts[1]
+                            if 0 <= idx < len(self.accounts):
+                                acc = self.accounts[idx]
+                                sv = acc.setdefault("cfg", self._default_acc_settings()).setdefault("services", {})
+                                sv[sv_k] = not bool(sv.get(sv_k, True))
+                                self._save_accounts_storage()
+                                sv_kb = {
+                                    "inline_keyboard": [
+                                        [
+                                            {"text": f"♟ الشطرنج: {'🟢' if sv.get('CHESS', True) else '🔴'}", "callback_data": f"cfg_acc_sv_tog_{idx}_CHESS"},
+                                            {"text": f"📡 الإشارات: {'🟢' if sv.get('SIGNALS', True) else '🔴'}", "callback_data": f"cfg_acc_sv_tog_{idx}_SIGNALS"}
+                                        ],
+                                        [
+                                            {"text": f"🗓️ المستقبلية: {'🟢' if sv.get('FUTURE', True) else '🔴'}", "callback_data": f"cfg_acc_sv_tog_{idx}_FUTURE"},
+                                            {"text": f"🃏 Jocker15M: {'🟢' if sv.get('JOCKER15M', True) else '🔴'}", "callback_data": f"cfg_acc_sv_tog_{idx}_JOCKER15M"}
+                                        ],
+                                        [
+                                            {"text": f"🕳️ الثغرات: {'🟢' if sv.get('EXPLOITS', True) else '🔴'}", "callback_data": f"cfg_acc_sv_tog_{idx}_EXPLOITS"}
+                                        ],
+                                        [{"text": "🔙 رجوع لإدارة الحسابات", "callback_data": "menu_accounts"}]
+                                    ]
+                                }
+                                await self.tg_api("editMessageText", {
+                                    "chat_id": ADMIN_CHAT_ID,
+                                    "message_id": msg_id,
+                                    "text": f"🧩 <b>الخدمات المفعّلة للحساب: {html.escape(acc['name'])}</b>",
+                                    "parse_mode": "HTML",
+                                    "reply_markup": sv_kb
+                                })
+                            continue
+                        elif data.startswith("cfg_acc_set_amounts_"):
+                            idx = int(data.replace("cfg_acc_set_amounts_", ""))
+                            self.awaiting_input = f"ACC_CFG_AMOUNTS_{idx}"
+                            await self.send_admin(
+                                f"💵 أرسل المبالغ الأساسية للحساب <b>{html.escape(self.accounts[idx]['name'])}</b> بالترتيب:\n"
+                                "<code>الشطرنج الإشارات المستقبلية Jocker15M الثغرات</code>\n"
+                                "مثال: <code>10 5 10 5 15</code> (أو رقم واحد لتعميمه على الكل مثل <code>10</code>):"
+                            )
+                            continue
+                        elif data.startswith("cfg_acc_set_mtg_"):
+                            idx = int(data.replace("cfg_acc_set_mtg_", ""))
+                            self.awaiting_input = f"ACC_CFG_MTG_{idx}"
+                            await self.send_admin(
+                                f"🔁 أرسل <b>عدد التدبيلات</b> ثم <b>المضاعف</b> للحساب <b>{html.escape(self.accounts[idx]['name'])}</b>:\n"
+                                "مثال: <code>2 2</code> (تعني تدبيلتان بمضاعف ×2 لجميع خدمات هذا الحساب):"
+                            )
+                            continue
+                        elif data.startswith("cfg_acc_set_limits_"):
+                            idx = int(data.replace("cfg_acc_set_limits_", ""))
+                            self.awaiting_input = f"ACC_CFG_LIMITS_{idx}"
+                            await self.send_admin(
+                                f"🎯 أرسل <b>حد الربح</b> ثم <b>حد الخسارة</b> للحساب <b>{html.escape(self.accounts[idx]['name'])}</b>:\n"
+                                "مثال: <code>50 30</code> (ربح +$50 وخسارة -$30):"
+                            )
                             continue
                         elif data == "set_demo_auth":
                             self.awaiting_input = "SET_DEMO_AUTH"
@@ -4677,6 +4952,59 @@ class AboodControlBot:
                                 self.build_main_keyboard()
                             )
 
+                        if self.awaiting_input and self.awaiting_input.startswith("ACC_CFG_AMOUNTS_"):
+                            idx = int(self.awaiting_input.replace("ACC_CFG_AMOUNTS_", ""))
+                            try:
+                                nums = [float(x.replace("$", "")) for x in text.split()]
+                                if 0 <= idx < len(self.accounts) and nums:
+                                    cfg = self.accounts[idx].setdefault("cfg", self._default_acc_settings())
+                                    keys = ["CHESS", "SIGNALS", "FUTURE", "JOCKER15M", "EXPLOITS"]
+                                    if len(nums) == 1:
+                                        for k in keys:
+                                            cfg["base_amounts"][k] = nums[0]
+                                    else:
+                                        for k, v in zip(keys, nums):
+                                            cfg["base_amounts"][k] = v
+                                    self._save_accounts_storage()
+                                    self.awaiting_input = None
+                                    await self.send_admin("✅ تم حفظ المبالغ الأساسية المستقلة للحساب بنجاح!", self.build_accounts_keyboard())
+                            except ValueError:
+                                await self.send_admin("⚠️ أرسل أرقامًا صحيحة مثل: <code>10 5 10 5 15</code>")
+                            continue
+
+                        if self.awaiting_input and self.awaiting_input.startswith("ACC_CFG_MTG_"):
+                            idx = int(self.awaiting_input.replace("ACC_CFG_MTG_", ""))
+                            try:
+                                parts = text.lower().replace("×", "").replace("x", "").split()
+                                st_v, mult_v = int(parts[0]), float(parts[1])
+                                if 0 <= idx < len(self.accounts):
+                                    cfg = self.accounts[idx].setdefault("cfg", self._default_acc_settings())
+                                    for k in ("CHESS", "SIGNALS", "FUTURE", "JOCKER15M", "EXPLOITS"):
+                                        cfg["mtg_steps"][k] = st_v
+                                        cfg["mtg_mult"][k] = mult_v
+                                    self._save_accounts_storage()
+                                    self.awaiting_input = None
+                                    await self.send_admin(f"✅ تم ضبط تدبيلات الحساب إلى <b>{st_v}</b> ومضاعف <b>×{mult_v:g}</b>.", self.build_accounts_keyboard())
+                            except Exception:
+                                await self.send_admin("⚠️ أرسل رقمين مثل: <code>2 2</code>")
+                            continue
+
+                        if self.awaiting_input and self.awaiting_input.startswith("ACC_CFG_LIMITS_"):
+                            idx = int(self.awaiting_input.replace("ACC_CFG_LIMITS_", ""))
+                            try:
+                                parts = [float(x.replace("$", "")) for x in text.split()]
+                                if 0 <= idx < len(self.accounts) and len(parts) >= 2:
+                                    cfg = self.accounts[idx].setdefault("cfg", self._default_acc_settings())
+                                    cfg["profit_limit"] = parts[0]
+                                    cfg["loss_limit"] = parts[1]
+                                    cfg["limits_enabled"] = True
+                                    self._save_accounts_storage()
+                                    self.awaiting_input = None
+                                    await self.send_admin(f"✅ تم ضبط حدود الحساب (+${parts[0]:g} / -${parts[1]:g}) وتفعيلها.", self.build_accounts_keyboard())
+                            except Exception:
+                                await self.send_admin("⚠️ أرسل رقمين مثل: <code>50 30</code>")
+                            continue
+
                         elif self.awaiting_input == "SET_DEMO_AUTH":
                             ok, uid = self.update_active_account_single_mode(text, target_is_demo=True)
                             if ok:
@@ -5212,6 +5540,260 @@ class AboodControlBot:
     # ==========================================
     # التنفيذ الفوري في بداية الشمعة بالملي ثانية + التقييد الذكي للحدود
     # ==========================================
+    async def _sub_account_session_runner(self, acc_idx: int):
+        headers = {
+            "Origin": "https://pocketoption.com",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        }
+        ws_params = inspect.signature(websockets.connect).parameters
+        header_key = "additional_headers" if "additional_headers" in ws_params else "extra_headers"
+
+        while True:
+            if acc_idx >= len(self.accounts):
+                await asyncio.sleep(3)
+                continue
+            acc = self.accounts[acc_idx]
+            uid = str(acc["uid"])
+            cfg = acc.get("cfg", {})
+
+            if not self.multi_accounts_enabled or not self.is_running or acc_idx == self.active_account_idx or not cfg.get("enabled", False):
+                if uid in self.sub_ws_clients:
+                    try:
+                        await self.sub_ws_clients[uid].close()
+                    except Exception:
+                        pass
+                    self.sub_ws_clients.pop(uid, None)
+                    self.sub_ws_auth[uid] = False
+                await asyncio.sleep(1.5)
+                continue
+
+            use_demo = bool(cfg.get("is_demo", True))
+            if not use_demo and not acc.get("has_dedicated_live"):
+                await asyncio.sleep(3)
+                continue
+
+            ws_url = "wss://demo-api-eu.po.market/socket.io/?EIO=4&transport=websocket" if use_demo else "wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket"
+            auth_f = acc.get("demo_auth_frame") if use_demo else acc.get("live_auth_frame")
+
+            try:
+                async with websockets.connect(ws_url, **{header_key: headers, "ping_interval": None, "close_timeout": 5}) as sub_ws:
+                    self.sub_ws_clients[uid] = sub_ws
+                    self.sub_ws_auth[uid] = False
+                    log("MULTI_ACC", f"🔗 جاري ربط الحساب الإضافي [{acc['name']} | {uid}] ({'Demo' if use_demo else 'Live'})...")
+
+                    async def sub_hb():
+                        while True:
+                            await asyncio.sleep(12)
+                            if self.sub_ws_auth.get(uid):
+                                try:
+                                    await sub_ws.send('42["ps"]')
+                                except Exception:
+                                    break
+
+                    hb_t = asyncio.create_task(sub_hb())
+                    pending_bin = None
+                    try:
+                        async for raw in sub_ws:
+                            if not self.is_running or not cfg.get("enabled", False) or acc_idx == self.active_account_idx:
+                                break
+                            if isinstance(raw, str):
+                                if raw.startswith("0"):
+                                    await sub_ws.send("40")
+                                elif raw.startswith("40"):
+                                    await sub_ws.send(auth_f)
+                                elif raw == "2":
+                                    await sub_ws.send("3")
+                                elif raw.startswith("42"):
+                                    try:
+                                        p = json.loads(raw[2:])
+                                        if isinstance(p, list) and len(p) >= 2:
+                                            ev, dt = p[0], p[1]
+                                            if ev == "successauth":
+                                                self.sub_ws_auth[uid] = True
+                                                log("MULTI_ACC", f"✅ تم اتصال الحساب الإضافي [{acc['name']} | {uid}] بنجاح!")
+                                            elif ev == "successupdateBalance" and isinstance(dt, dict):
+                                                if dt.get("isDemo") is None or bool(dt.get("isDemo")) == use_demo:
+                                                    nb = float(dt.get("balance", 0))
+                                                    self.sub_ws_balances[uid] = nb
+                                                    if uid not in self.sub_ws_start_bal:
+                                                        self.sub_ws_start_bal[uid] = nb
+                                            elif ev == "successopenOrder" and isinstance(dt, dict):
+                                                op = dt.get("openPrice")
+                                                if op is not None and self.sub_ws_active_trades.get(uid):
+                                                    self.sub_ws_active_trades[uid][-1]["entry_price"] = float(op)
+                                    except Exception:
+                                        pass
+                                elif raw.startswith("451-"):
+                                    try:
+                                        hdr = json.loads(raw[4:])
+                                        pending_bin = hdr[0] if isinstance(hdr, list) and hdr else None
+                                    except Exception:
+                                        pending_bin = None
+                            elif isinstance(raw, bytes) and pending_bin:
+                                ev_b = pending_bin
+                                pending_bin = None
+                                try:
+                                    td = raw.decode("utf-8", errors="ignore")
+                                    idxs = [i for i in (td.find("{"), td.find("[")) if i != -1]
+                                    if idxs:
+                                        dt_b = json.loads(td[min(idxs):])
+                                        if ev_b == "successauth":
+                                            self.sub_ws_auth[uid] = True
+                                        elif ev_b == "successupdateBalance" and isinstance(dt_b, dict):
+                                            nb = float(dt_b.get("balance", 0))
+                                            self.sub_ws_balances[uid] = nb
+                                            if uid not in self.sub_ws_start_bal:
+                                                self.sub_ws_start_bal[uid] = nb
+                                except Exception:
+                                    pass
+                    finally:
+                        hb_t.cancel()
+                        self.sub_ws_clients.pop(uid, None)
+                        self.sub_ws_auth[uid] = False
+            except Exception as e:
+                self.sub_ws_clients.pop(uid, None)
+                self.sub_ws_auth[uid] = False
+                log("MULTI_ACC_WARN", f"انقطع اتصال الحساب الإضافي [{acc['name']}]: {e}")
+            await asyncio.sleep(2.0)
+
+    async def multi_accounts_worker_loop(self):
+        spawned_indices = set()
+        while True:
+            for i in range(len(self.accounts)):
+                if i not in spawned_indices:
+                    spawned_indices.add(i)
+                    asyncio.create_task(self._sub_account_session_runner(i))
+            await asyncio.sleep(2.0)
+
+    async def _execute_on_sub_accounts(
+        self,
+        asset: str,
+        direction: str,
+        trade_source: str,
+        duration_sec: int,
+        signal_uid: int | None
+    ):
+        if not self.multi_accounts_enabled or not self.is_running:
+            return
+        for idx, acc in enumerate(self.accounts):
+            if idx == self.active_account_idx:
+                continue
+            cfg = acc.get("cfg", {})
+            if not cfg.get("enabled", False):
+                continue
+            if not cfg.get("services", {}).get(trade_source, True):
+                continue
+
+            uid = str(acc["uid"])
+            sub_ws = self.sub_ws_clients.get(uid)
+            if not sub_ws or not self.sub_ws_auth.get(uid):
+                continue
+
+            cur_b = self.sub_ws_balances.get(uid)
+            st_b = self.sub_ws_start_bal.get(uid)
+            if cfg.get("limits_enabled") and cur_b is not None and st_b is not None:
+                diff_b = cur_b - st_b
+                if cfg.get("profit_limit", 0) > 0 and diff_b >= cfg["profit_limit"]:
+                    cfg["enabled"] = False
+                    self._save_accounts_storage()
+                    asyncio.create_task(self.send_admin(f"🎯 <b>[{html.escape(acc['name'])}]</b> بلغ حد الربح (+${diff_b:.2f}) وتم إيقافه تلقائيًا."))
+                    continue
+                if cfg.get("loss_limit", 0) > 0 and (-diff_b) >= cfg["loss_limit"]:
+                    cfg["enabled"] = False
+                    self._save_accounts_storage()
+                    asyncio.create_task(self.send_admin(f"🛑 <b>[{html.escape(acc['name'])}]</b> بلغ حد الخسارة (-${abs(diff_b):.2f}) وتم إيقافه تلقائيًا."))
+                    continue
+
+            base_amt = float(cfg.get("base_amounts", {}).get(trade_source, 10.0))
+            mtg_steps = int(cfg.get("mtg_steps", {}).get(trade_source, 1))
+            mtg_mult = float(cfg.get("mtg_mult", {}).get(trade_source, 2.0))
+            use_demo = bool(cfg.get("is_demo", True))
+
+            asyncio.create_task(
+                self._run_sub_account_trade_cycle(
+                    acc=acc,
+                    sub_ws=sub_ws,
+                    asset=asset,
+                    direction=direction,
+                    base_amt=base_amt,
+                    mtg_steps=mtg_steps,
+                    mtg_mult=mtg_mult,
+                    use_demo=use_demo,
+                    trade_source=trade_source,
+                    duration_sec=duration_sec,
+                    signal_uid=signal_uid,
+                )
+            )
+
+    async def _run_sub_account_trade_cycle(
+        self,
+        acc: dict,
+        sub_ws,
+        asset: str,
+        direction: str,
+        base_amt: float,
+        mtg_steps: int,
+        mtg_mult: float,
+        use_demo: bool,
+        trade_source: str,
+        duration_sec: int,
+        signal_uid: int | None,
+    ):
+        uid = str(acc["uid"])
+        acc_name = acc["name"]
+        attempts = 1 + max(0, mtg_steps)
+        await self.ensure_subscribed(asset)
+
+        for step in range(attempts):
+            if not self.is_running or not acc.get("cfg", {}).get("enabled", False):
+                break
+            cur_ws = self.sub_ws_clients.get(uid)
+            if not cur_ws or not self.sub_ws_auth.get(uid):
+                break
+
+            amt = base_amt * (mtg_mult ** step)
+            amt = int(amt) if float(amt).is_integer() else round(amt, 2)
+            req_id = int(time.time() * 1000) + step
+            open_p = self.latest_prices.get(asset)
+
+            t_rec = {"asset": asset, "entry_price": open_p, "amount": amt}
+            self.sub_ws_active_trades.setdefault(uid, []).append(t_rec)
+
+            payload = {
+                "asset": asset,
+                "amount": amt,
+                "action": direction,
+                "isDemo": 1 if use_demo else 0,
+                "requestId": req_id,
+                "optionType": 100,
+                "time": int(duration_sec)
+            }
+            try:
+                await cur_ws.send(f'42["openOrder",{json.dumps(payload)}]')
+                log("MULTI_EXEC", f"⚡ [{acc_name} | {uid}] دخول [{trade_source}] {asset} ({direction.upper()}) بمبلغ ${amt} [محاولة {step+1}/{attempts}]")
+            except Exception as e:
+                log("MULTI_ERR", f"❌ [{acc_name}] فشل إرسال الصفقة: {e}")
+                break
+
+            await asyncio.sleep(max(1.0, float(duration_sec) - self.entry_lead_seconds))
+
+            end_p = self.latest_prices.get(asset)
+            st_p = t_rec.get("entry_price")
+            if self.sub_ws_active_trades.get(uid) and t_rec in self.sub_ws_active_trades[uid]:
+                self.sub_ws_active_trades[uid].remove(t_rec)
+
+            if st_p is not None and end_p is not None:
+                if end_p == st_p:
+                    continue
+                won = (end_p < st_p) if direction == "put" else (end_p > st_p)
+                if won:
+                    log("MULTI_WIN", f"🏆 [{acc_name}] ربح [{trade_source}] {asset} من المحاولة {step+1} (+${amt})")
+                    break
+                else:
+                    log("MULTI_LOSS", f"🔁 [{acc_name}] خسارة المحاولة {step+1}/{attempts} على {asset}")
+            else:
+                break
+
     async def open_trade(
         self,
         asset: str,
@@ -5347,6 +5929,17 @@ class AboodControlBot:
             f"⚡ تنفيذ [{src_tag}|{mode_tag}]{tag_note} | {sig_sym} | {dir_text} | المبلغ: ${amount} | "
             f"سعر الفتح: {entry_price} | [محاولة {g_idx + 1}/{len(ladder)}]"
         )
+
+        if g_idx == 0 and p_idx == 0 and not is_draw_retry:
+            asyncio.create_task(
+                self._execute_on_sub_accounts(
+                    asset=asset,
+                    direction=direction,
+                    trade_source=trade_source,
+                    duration_sec=int(duration_sec),
+                    signal_uid=signal_uid,
+                )
+            )
 
     def evaluate_trade_result(self, trade: dict) -> str:
         asset = trade["asset"]
@@ -6644,6 +7237,98 @@ class AboodControlBot:
     # ==========================================
     # محرك القنص السريع المدمج (PULSE ENGINE — M1 Quick Sniper)
     # ==========================================
+    async def run(self):
+        headers = {
+            "Origin": "https://pocketoption.com",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        }
+        await self.start_keepalive_web_server()
+
+        connector = aiohttp.TCPConnector(force_close=True)
+        async with aiohttp.ClientSession(connector=connector) as http_session:
+            self.http_session = http_session
+            asyncio.create_task(self.channel_sender_worker())
+            asyncio.create_task(self.telegram_polling_loop())
+            asyncio.create_task(self.telethon_channel_listener_loop())
+            asyncio.create_task(self.precision_entry_watcher())
+            asyncio.create_task(self.daily_midnight_stats_scheduler())
+            asyncio.create_task(self.future_three_daily_watcher_loop())
+            asyncio.create_task(self.multi_accounts_worker_loop())
+
+            await self.send_admin(self.format_dashboard_text(), self.build_main_keyboard())
+
+            ws_params = inspect.signature(websockets.connect).parameters
+            header_key = "additional_headers" if "additional_headers" in ws_params else "extra_headers"
+
+            while True:
+                self.authenticated = False
+                self.subscribed_pairs.clear()
+                if self.mode in ("LOCKED", "IN_TRADE"):
+                    self.switch_pair_keep_global("إعادة الاتصال بالسيرفر")
+
+                ws_url = self.get_ws_url()
+                try:
+                    log("WS", f"جاري الاتصال بسيرفر السوق: {ws_url}")
+                    connect_kwargs = {
+                        header_key: headers,
+                        "ping_interval": None,
+                        "close_timeout": 5
+                    }
+                    async with websockets.connect(ws_url, **connect_kwargs) as ws:
+                        self.ws = ws
+                        log("WS", "تم فتح اتصال WebSocket بنجاح...")
+                        hb_task = asyncio.create_task(self.keepalive_heartbeat_loop(ws))
+                        scan_task = asyncio.create_task(self.scanner_rotation_loop(ws))
+
+                        async for raw_msg in ws:
+                            if isinstance(raw_msg, str):
+                                if raw_msg.startswith("0"):
+                                    await ws.send("40")
+                                elif raw_msg.startswith("40"):
+                                    await ws.send(self.auth_frame)
+                                elif raw_msg == "2":
+                                    await ws.send("3")
+                                elif raw_msg.startswith("42"):
+                                    try:
+                                        parsed = json.loads(raw_msg[2:])
+                                        if isinstance(parsed, list) and len(parsed) >= 2:
+                                            await self.handle_payload(parsed[0], parsed[1])
+                                    except Exception:
+                                        pass
+                                elif raw_msg.startswith("451-"):
+                                    try:
+                                        header = json.loads(raw_msg[4:])
+                                        if isinstance(header, list) and len(header) >= 1:
+                                            self.pending_binary_event = header[0]
+                                    except Exception:
+                                        self.pending_binary_event = None
+
+                            elif isinstance(raw_msg, bytes):
+                                event_name = self.pending_binary_event
+                                self.pending_binary_event = None
+                                if event_name:
+                                    try:
+                                        text_data = raw_msg.decode("utf-8", errors="ignore")
+                                        indices = [i for i in (text_data.find("{"), text_data.find("[")) if i != -1]
+                                        if indices:
+                                            json_start = min(indices)
+                                            data = json.loads(text_data[json_start:])
+                                            await self.handle_payload(event_name, data)
+                                    except Exception:
+                                        pass
+
+                        hb_task.cancel()
+                        scan_task.cancel()
+                        self.ws = None
+                        log("WS_CLOSE", f"أغلق السيرفر الاتصال (Code: {ws.close_code})")
+
+                except Exception as e:
+                    self.ws = None
+                    log("ERROR", f"انقطع الاتصال ({e}) — إعادة الاتصال الفورية خلال ثانية...")
+
+                await asyncio.sleep(1.5)
+
+
 if __name__ == "__main__":
     bot = AboodControlBot()
     try:
