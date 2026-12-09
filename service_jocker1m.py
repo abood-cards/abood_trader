@@ -3,7 +3,7 @@ import html
 import re
 import time
 from datetime import datetime
-from config_and_utils import *
+from config_and_utils import TZ_UTC3, log, parse_jocker1m_signal, classify_jocker1m_outcome
 
 
 class Jocker1MMixin:
@@ -11,6 +11,7 @@ class Jocker1MMixin:
 
     async def handle_jocker1m_channel_event(self, event, txt: str, clean_cid: str, ch_title: str):
         u_raw = txt.upper()
+        log("JOCKER1M_RX", f"📩 رسالة من قناة Jocker1M ({ch_title or clean_cid}): {txt.replace(chr(10), ' | ')[:140]}")
         if "PROFIT" in u_raw or re.search(r"\bLOSS\b", u_raw) or "DAILY RES" in u_raw:
             return
         if ch_title and self.svc_channel_names.get("JOCKER1M_1M") != ch_title:
@@ -23,6 +24,7 @@ class Jocker1MMixin:
 
         parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
         if not parsed:
+            log("JOCKER1M_PARSE_SKIP", f"⚠️ تعذر تحليل الرسالة كإشارة Jocker1M: {txt[:100]}")
             return
 
         self.jocker1m_recent_ids.add(msg_key)
@@ -36,15 +38,16 @@ class Jocker1MMixin:
 
         clean_pair = f"{parsed['base_code']}-OTC"
         dir_line = "┃ 🔴 <b>PUT DOWN 📉</b>" if parsed["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
-        card_msg = (
-            f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
-            f"┃ 🃏 <b>Jocker1M (1M • OTC)</b>\n"
-            f"┃ 🏛 <code>{clean_pair}</code>\n"
-            f"┃ ⏰ Entry  <code>{parsed['entry_time_utc3_str']}</code> [UTC+3]\n"
-            f"┃ ⏱ Expiry  M1\n"
-            f"{dir_line}\n"
-            f"╰━━━━━━━━━━━━━━━╯"
-        )
+        card_lines = [
+            "╭━━━[ 🛡 عبود تريدينج ]━╮",
+            "┃ 🃏 <b>Jocker1M (1M • OTC)</b>",
+            f"┃ 🏛 <code>{clean_pair}</code>",
+            f"┃ ⏰ Entry  <code>{parsed['entry_time_utc3_str']}</code> [UTC+3]",
+            "┃ ⏱ Expiry  M1",
+            dir_line,
+            "╰━━━━━━━━━━━━━━━╯"
+        ]
+        card_msg = chr(10).join(card_lines)
         uid = self.enqueue_new_signal(card_msg)
         parsed["signal_uid"] = uid
         self.svc_enabled["JOCKER1M_1M"] = True
@@ -96,6 +99,10 @@ class Jocker1MMixin:
         start_bound = start_dt.replace(hour=0, minute=0, second=0, microsecond=0)
         end_bound = end_dt.replace(hour=23, minute=59, second=59, microsecond=0)
 
+        from config_and_utils import TELETHON_AVAILABLE, TG_API_ID, TG_API_HASH, TG_SESSION_STRING
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+
         if not TELETHON_AVAILABLE or not (TG_API_ID and TG_API_HASH and TG_SESSION_STRING):
             return (
                 "⚠️ <b>تحليل سجل قناة Jocker1M يتطلب ربط حساب Telethon</b> "
@@ -103,7 +110,7 @@ class Jocker1MMixin:
             )
 
         client = None
-        day_stats = {}  # "DD/MM/YYYY" -> {"win": int, "loss": int}
+        day_stats = {}
         scanned_msgs = 0
 
         try:
@@ -149,13 +156,13 @@ class Jocker1MMixin:
                     pass
 
         if not day_stats:
-            return (
-                f"📊 <b>تحليل قناة Jocker1M (1 دقيقة)</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"📢 <b>القناة:</b> <b>{html.escape(self.svc_channel_names.get('JOCKER1M_1M', 'joker Trading BOT VIP'))}</b> (<code>{self.jocker1m_chat_id}</code>)\n"
-                f"📅 <b>الفترة:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code> ⬅️ <code>{end_dt.strftime('%d/%m/%Y')}</code>\n"
+            return chr(10).join([
+                "📊 <b>تحليل قناة Jocker1M (1 دقيقة)</b>",
+                "━━━━━━━━━━━━━━━━━━━━",
+                f"📢 <b>القناة:</b> <b>{html.escape(self.svc_channel_names.get('JOCKER1M_1M', 'joker Trading BOT VIP'))}</b> (<code>{self.jocker1m_chat_id}</code>)",
+                f"📅 <b>الفترة:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code> ⬅️ <code>{end_dt.strftime('%d/%m/%Y')}</code>",
                 f"ℹ️ لم يتم العثور على نتائج صفقات ضمن هذه الفترة (تم فحص {scanned_msgs} رسالة)."
-            )
+            ])
 
         sorted_days = sorted(
             day_stats.keys(),
@@ -172,17 +179,17 @@ class Jocker1MMixin:
             dl = day_stats[d_s]["loss"]
             day_lines.append(f"• <code>{d_s}</code>: 🟢 رابحة <b>{dw}</b> | 🔴 خاسرة <b>{dl}</b>")
 
-        return (
-            f"🃏 <b>إحصائيات Jocker1M الدقيقة (1 دقيقة)</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"📢 <b>القناة:</b> <b>{html.escape(self.svc_channel_names.get('JOCKER1M_1M', 'joker Trading BOT VIP'))}</b> (<code>{self.jocker1m_chat_id}</code>)\n"
-            f"📅 <b>الفترة:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code> ⬅️ <code>{end_dt.strftime('%d/%m/%Y')}</code>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"🗓️ <b>في كل يوم:</b>\n" + "\n".join(day_lines) + "\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"📈 <b>إجمالي الفترة:</b>\n"
-            f"• 🟢 إجمالي الرابحة: <b>{tot_w}</b>\n"
-            f"• 🔴 إجمالي الخاسرة: <b>{tot_l}</b>\n"
+        return chr(10).join([
+            "🃏 <b>إحصائيات Jocker1M الدقيقة (1 دقيقة)</b>",
+            "━━━━━━━━━━━━━━━━━━━━",
+            f"📢 <b>القناة:</b> <b>{html.escape(self.svc_channel_names.get('JOCKER1M_1M', 'joker Trading BOT VIP'))}</b> (<code>{self.jocker1m_chat_id}</code>)",
+            f"📅 <b>الفترة:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code> ⬅️ <code>{end_dt.strftime('%d/%m/%Y')}</code>",
+            "━━━━━━━━━━━━━━━━━━━━",
+            "🗓️ <b>في كل يوم:</b>",
+            *day_lines,
+            "━━━━━━━━━━━━━━━━━━━━",
+            "📈 <b>إجمالي الفترة:</b>",
+            f"• 🟢 إجمالي الرابحة: <b>{tot_w}</b>",
+            f"• 🔴 إجمالي الخاسرة: <b>{tot_l}</b>",
             f"• 📊 مجموع الصفقات: <b>{tot_all}</b> (نسبة النجاح: <b>{win_pct:.1f}%</b>)"
-        )
-
+        ])
