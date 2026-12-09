@@ -6035,7 +6035,7 @@ class AboodControlBot:
         trade_source: str = "CHESS",
         duration_sec: int = TRADE_DURATION
     ):
-        if not self.ws or not self.authenticated or not self.is_running:
+        if not self.ws or not self.authenticated or (not self.is_running and trade_source != "JOCKER1M_1M"):
             return
 
         if self.check_and_enforce_limits():
@@ -6583,7 +6583,7 @@ class AboodControlBot:
                     )
                 self.refresh_mode_state()
 
-            if self.jocker1m_pending_queue and self.is_running and self.svc_enabled.get("JOCKER1M_1M", False):
+            if self.jocker1m_pending_queue and self.svc_enabled.get("JOCKER1M_1M", False):
                 due_j1ms = [j for j in self.jocker1m_pending_queue if now_utc >= (j["entry_epoch_utc"] + self.jocker1m_entry_delay)]
                 for j1_item in due_j1ms:
                     if j1_item in self.jocker1m_pending_queue:
@@ -7261,9 +7261,7 @@ class AboodControlBot:
         s = (raw_cid or "").strip()
         if s.startswith("-100"):
             return s[4:]
-        if s.startswith("-"):
-            return s[1:]
-        return s
+        return s.lstrip("-")
 
     async def process_exploit_channel_message(self, text: str):
         if not text:
@@ -7469,20 +7467,23 @@ class AboodControlBot:
                                 self._save_bot_state()
                             await self.process_exploit_channel_message(txt)
 
-                        j1m_target_id = self._normalize_chat_id_key(self.jocker1m_chat_id)
-                        if j1m_target_id and clean_cid == j1m_target_id:
+                        j1m_raw_cfg = (self.jocker1m_chat_id or "").strip()
+                        j1m_target_id = self._normalize_chat_id_key(j1m_raw_cfg)
+                        raw_cid_clean = cid.lstrip("-")
+                        is_j1m_ch = bool(
+                            (j1m_target_id and (clean_cid == j1m_target_id or raw_cid_clean == j1m_target_id))
+                            or ("JOCKER TRADING BOT VIP" in ch_title.upper())
+                        )
+                        if is_j1m_ch:
                             if ch_title and self.svc_channel_names.get("JOCKER1M_1M") != ch_title:
                                 self.svc_channel_names["JOCKER1M_1M"] = ch_title
                                 self._save_bot_state()
-                        if j1m_target_id and clean_cid == j1m_target_id and self.svc_enabled.get("JOCKER1M_1M", False):
+                        if is_j1m_ch and self.svc_enabled.get("JOCKER1M_1M", False):
                             j1_key = f"j1m_{clean_cid}_{event.id}"
                             if j1_key not in self.jocker1m_recent_ids:
                                 self.jocker1m_recent_ids.add(j1_key)
                                 j1_parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
-                                if j1_parsed and j1_parsed["entry_epoch_utc"] >= (time.time() - 180.0):
-                                    now_ep_j1 = time.time()
-                                    if j1_parsed["entry_epoch_utc"] < now_ep_j1:
-                                        j1_parsed["entry_epoch_utc"] = now_ep_j1 - 0.05
+                                if j1_parsed:
                                     clean_j1_pair = f"{j1_parsed['base_code']}-OTC" if j1_parsed.get("is_otc") else j1_parsed["base_code"]
                                     d_line1 = "┃ 🔴 <b>PUT DOWN 📉</b>" if j1_parsed["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
                                     j1_card_now = (
@@ -7496,9 +7497,13 @@ class AboodControlBot:
                                     )
                                     j1_uid = self.enqueue_new_signal(j1_card_now)
                                     j1_parsed["signal_uid"] = j1_uid
+                                    now_ep_j1 = time.time()
+                                    if j1_parsed["entry_epoch_utc"] < now_ep_j1:
+                                        j1_parsed["entry_epoch_utc"] = now_ep_j1 - 0.05
                                     self.jocker1m_pending_queue.append(j1_parsed)
                                     self.jocker1m_pending_queue.sort(key=lambda x: x["entry_epoch_utc"])
                                     self.refresh_mode_state()
+                                    log("JOCKER1M_QUEUED", f"🃏 استلام وإرسال Jocker1M ({clean_j1_pair}) الساعة {j1_parsed['entry_time_utc3_str']}")
 
                         j_target_id = self._normalize_chat_id_key(self.jocker_chat_id)
                         if j_target_id and clean_cid == j_target_id:
