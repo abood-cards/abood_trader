@@ -1069,6 +1069,8 @@ class AboodControlBot:
                     for k, v in st["svc_enabled"].items():
                         if k in self.svc_enabled:
                             self.svc_enabled[k] = bool(v)
+                if st.get("selected_service_view") == "JOCKER1M_1M" or st.get("bot_engine_mode") == "JOCKER1M_1M":
+                    self.svc_enabled["JOCKER1M_1M"] = True
                 if isinstance(st.get("svc_payout_filter_enabled"), dict):
                     for k, v in st["svc_payout_filter_enabled"].items():
                         if k in self.svc_payout_filter_enabled:
@@ -6063,6 +6065,9 @@ class AboodControlBot:
 
         self.trade_seq += 1
         entry_price = self.latest_prices.get(asset)
+        if entry_price is None and asset in self.candles and self.candles[asset]:
+            last_m_k = max(self.candles[asset].keys())
+            entry_price = float(self.candles[asset][last_m_k].get("close", 0.0)) or None
         now_srv = self.get_server_now()
         if trade_source == "JOCKER1M_1M":
             close_ts = now_srv + float(duration_sec) + SERVER_CLOCK_OFFSET
@@ -7465,18 +7470,21 @@ class AboodControlBot:
                             await self.process_exploit_channel_message(txt)
 
                         j1m_target_id = self._normalize_chat_id_key(self.jocker1m_chat_id)
+                        u_title = ch_title.upper()
                         is_j1m_ch = bool(
                             (j1m_target_id and (clean_cid == j1m_target_id or cid.lstrip("-") == j1m_target_id))
-                            or ("JOCKER TRADING BOT VIP" in ch_title.upper())
+                            or ("JOCKER TRADING" in u_title and "BOT" in u_title)
+                            or ("JOCKER TRADING BOT VIP" in u_title)
                         )
                         if is_j1m_ch:
                             if ch_title and self.svc_channel_names.get("JOCKER1M_1M") != ch_title:
                                 self.svc_channel_names["JOCKER1M_1M"] = ch_title
                                 self._save_bot_state()
-                        if is_j1m_ch and self.svc_enabled.get("JOCKER1M_1M", False):
                             j1_key = f"j1m_{clean_cid}_{event.id}"
                             if j1_key not in self.jocker1m_recent_ids:
                                 self.jocker1m_recent_ids.add(j1_key)
+                                if len(self.jocker1m_recent_ids) > 500:
+                                    self.jocker1m_recent_ids.clear()
                                 j1_parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
                                 if j1_parsed:
                                     now_ep_j1 = time.time()
@@ -7495,9 +7503,12 @@ class AboodControlBot:
                                     )
                                     j1_uid = self.enqueue_new_signal(j1_card_now)
                                     j1_parsed["signal_uid"] = j1_uid
-                                    self.jocker1m_pending_queue.append(j1_parsed)
-                                    self.jocker1m_pending_queue.sort(key=lambda x: x["entry_epoch_utc"])
-                                    self.refresh_mode_state()
+                                    if self.svc_enabled.get("JOCKER1M_1M", False):
+                                        self.jocker1m_pending_queue.append(j1_parsed)
+                                        self.jocker1m_pending_queue.sort(key=lambda x: x["entry_epoch_utc"])
+                                        self.refresh_mode_state()
+                                else:
+                                    self.enqueue_new_signal(f"🃏 <b>Jocker1M:</b>\n<code>{html.escape(txt[:400])}</code>")
 
                         j_target_id = self._normalize_chat_id_key(self.jocker_chat_id)
                         if j_target_id and clean_cid == j_target_id:
