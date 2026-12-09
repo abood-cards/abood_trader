@@ -6040,7 +6040,7 @@ class AboodControlBot:
         trade_source: str = "CHESS",
         duration_sec: int = TRADE_DURATION
     ):
-        if not self.ws or not self.authenticated or (not self.is_running and trade_source not in ("JOCKER1M_1M", "EXPLOITS")):
+        if not self.ws or not self.authenticated or (not self.is_running and trade_source not in ("JOCKER1M_1M", "EXPLOITS") and not self.svc_enabled.get("JOCKER1M_1M", False)):
             return
 
         if self.check_and_enforce_limits():
@@ -6613,7 +6613,7 @@ class AboodControlBot:
                 self.refresh_mode_state()
 
             if self.jocker1m_pending_queue and self.svc_enabled.get("JOCKER1M_1M", False):
-                self.jocker1m_pending_queue = [j for j in self.jocker1m_pending_queue if (now_utc - j["entry_epoch_utc"]) <= 12.0]
+                self.jocker1m_pending_queue = [j for j in self.jocker1m_pending_queue if (now_utc - j["entry_epoch_utc"]) <= 90.0]
                 due_j1ms = [j for j in self.jocker1m_pending_queue if now_utc >= j["entry_epoch_utc"]]
                 for j1_item in due_j1ms:
                     if j1_item in self.jocker1m_pending_queue:
@@ -7522,8 +7522,11 @@ class AboodControlBot:
                                 j1_parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
                                 if j1_parsed:
                                     now_ts_j1 = time.time()
-                                    if j1_parsed["entry_epoch_utc"] < (now_ts_j1 - 30.0):
-                                        j1_parsed["entry_epoch_utc"] = now_ts_j1
+                                    if j1_parsed["entry_epoch_utc"] < (now_ts_j1 - 2.0):
+                                        # ضبط وقت الدخول على بداية الدقيقة الحالية أو القادمة مباشرة للتنفيذ الفعلي الدقيق
+                                        cur_min_start = float((int(now_ts_j1) // 60) * 60)
+                                        j1_parsed["entry_epoch_utc"] = cur_min_start if (now_ts_j1 - cur_min_start) <= 1.0 else (cur_min_start + 60.0)
+                                        j1_parsed["entry_time_utc3_str"] = datetime.fromtimestamp(j1_parsed["entry_epoch_utc"], tz=TZ_UTC3).strftime("%H:%M:%S")
                                     clean_j1_pair = f"{j1_parsed['base_code']}-OTC" if j1_parsed.get("is_otc") else j1_parsed["base_code"]
                                     d_line1 = "┃ 🔴 <b>PUT DOWN 📉</b>" if j1_parsed["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
                                     j1_card_now = (
