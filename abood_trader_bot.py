@@ -768,12 +768,11 @@ class AboodControlBot:
         self.selected_service_view = "CHESS"
         self.ui_screen = "GENERAL"
         self.svc_enabled = {
-            "CHESS": True,
-                        "FUTURE": False,
-            "JOCKER15M": False,
-            "JOCKER15M_1M": False,
+            "CHESS": False,
+            "FUTURE": True,
+            "JOCKER15M": True,
             "JOCKER1M_1M": True,
-            "EXPLOITS": False,
+            "EXPLOITS": True,
         }
         self.svc_payout_filter_enabled = {
             "CHESS": True,
@@ -1069,8 +1068,11 @@ class AboodControlBot:
                     for k, v in st["svc_enabled"].items():
                         if k in self.svc_enabled:
                             self.svc_enabled[k] = bool(v)
-                if st.get("selected_service_view") == "JOCKER1M_1M" or st.get("bot_engine_mode") == "JOCKER1M_1M":
-                    self.svc_enabled["JOCKER1M_1M"] = True
+                self.svc_enabled["CHESS"] = False
+                self.svc_enabled["JOCKER1M_1M"] = True
+                self.svc_enabled["JOCKER15M"] = True
+                self.svc_enabled["EXPLOITS"] = True
+                self.svc_enabled["FUTURE"] = True
                 if isinstance(st.get("svc_payout_filter_enabled"), dict):
                     for k, v in st["svc_payout_filter_enabled"].items():
                         if k in self.svc_payout_filter_enabled:
@@ -2004,6 +2006,8 @@ class AboodControlBot:
             for i in range(total_attempts):
                 val = active_base * (mult ** i)
                 ladder.append(int(val) if float(val).is_integer() else round(val, 2))
+            if src == "JOCKER1M_1M" and len(ladder) > 2:
+                return ladder[:2]
             return ladder
 
         steps = self.global_steps if self.martingale_enabled else 1
@@ -6117,6 +6121,7 @@ class AboodControlBot:
             "is_cont": is_cont_entry,
             "source": trade_source,
             "duration_sec": duration_sec,
+            "entry_time_str": datetime.fromtimestamp(time.time(), tz=TZ_UTC3).strftime("%H:%M:%S"),
         }
         self.active_trades.append(trade_obj)
         self.refresh_mode_state()
@@ -6324,12 +6329,18 @@ class AboodControlBot:
                         self.record_trade_outcome(sig_sym, is_win=True, attempt_num=attempt_num, trade_source=t_source)
                         if t_source in ("FUTURE", "JOCKER15M", "JOCKER1M_1M"):
                             self._handle_service_win_goal_step(t_source, is_win=True)
-                        win_msg = (
-                            f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
-                            f"┃ 🏛 <code>{sig_sym}</code>\n"
-                            f"┃ 🏆 <b>WIN{sup_num} ✅</b>\n"
-                            f"╰━━━━━━━━━━━━━━━╯"
-                        )
+                        if t_source == "JOCKER1M_1M":
+                            d_arw = "⬆️" if direction == "call" else "⬇️"
+                            g_tag = " 1G" if attempt_num >= 2 else ""
+                            t_lbl = trade.get("entry_time_str") or datetime.fromtimestamp(time.time(), tz=TZ_UTC3).strftime("%H:%M:%S")
+                            win_msg = f"✅ <b>PROFIT{g_tag}</b> -> <code>{sig_sym}</code> <code>{t_lbl}</code> {d_arw}"
+                        else:
+                            win_msg = (
+                                f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
+                                f"┃ 🏛 <code>{sig_sym}</code>\n"
+                                f"┃ 🏆 <b>WIN{sup_num} ✅</b>\n"
+                                f"╰━━━━━━━━━━━━━━━╯"
+                            )
                         self.enqueue_signal_reply(sig_uid, win_msg)
 
                         if not any(t["g_idx"] > 0 for t in self.active_trades):
@@ -6391,6 +6402,11 @@ class AboodControlBot:
                         break
 
                     # معالجة خسارة وتدبيل صفقات قناة الإشارات (SIGNALS) أو القنص السريع (PULSE) أو الإشارات المستقبلية (FUTURE)
+                    if t_source == "EXPLOITS":
+                        self.record_trade_outcome(sig_sym, is_win=False, attempt_num=1, trade_source="EXPLOITS")
+                        self.enqueue_signal_reply(sig_uid, f"❌ <b>LOSS</b> -> <code>{sig_sym}</code>")
+                        self.current_cycle_spent = 0.0
+                        continue
                     if t_source in ("SIGNALS", "PULSE", "FUTURE", "JOCKER15M", "JOCKER1M_1M"):
                         next_g_idx = g_idx + 1
                         if next_g_idx < len(ladder) and self.is_running and self.svc_enabled.get(t_source, True):
@@ -6410,12 +6426,17 @@ class AboodControlBot:
                             self.record_trade_outcome(sig_sym, is_win=False, attempt_num=attempt_num, trade_source=t_source)
                             if t_source in ("FUTURE", "JOCKER15M", "JOCKER1M_1M"):
                                 self._handle_service_win_goal_step(t_source, is_win=False)
-                            loss_msg = (
-                                f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
-                                f"┃ 🏛 <code>{sig_sym}</code>\n"
-                                f"┃ ❌ <b>LOSS</b>\n"
-                                f"╰━━━━━━━━━━━━━━━╯"
-                            )
+                            if t_source == "JOCKER1M_1M":
+                                d_arw = "⬆️" if direction == "call" else "⬇️"
+                                t_lbl = trade.get("entry_time_str") or datetime.fromtimestamp(time.time(), tz=TZ_UTC3).strftime("%H:%M:%S")
+                                loss_msg = f"❌ <b>LOSS</b> -> <code>{sig_sym}</code> <code>{t_lbl}</code> {d_arw}"
+                            else:
+                                loss_msg = (
+                                    f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
+                                    f"┃ 🏛 <code>{sig_sym}</code>\n"
+                                    f"┃ ❌ <b>LOSS</b>\n"
+                                    f"╰━━━━━━━━━━━━━━━╯"
+                                )
                             self.enqueue_signal_reply(sig_uid, loss_msg)
                             if self.boost_enabled and not self.in_boost_recovery:
                                 self.in_boost_recovery = True
@@ -6586,7 +6607,7 @@ class AboodControlBot:
                 self.refresh_mode_state()
 
             if self.jocker1m_pending_queue and self.svc_enabled.get("JOCKER1M_1M", False):
-                due_j1ms = [j for j in self.jocker1m_pending_queue if now_utc >= (j["entry_epoch_utc"] + self.jocker1m_entry_delay)]
+                due_j1ms = [j for j in self.jocker1m_pending_queue if now_utc >= j["entry_epoch_utc"]]
                 for j1_item in due_j1ms:
                     if j1_item in self.jocker1m_pending_queue:
                         self.jocker1m_pending_queue.remove(j1_item)
@@ -7360,7 +7381,7 @@ class AboodControlBot:
             dir_line = "┃ 🔴 <b>PUT DOWN 📉</b>" if d["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
             ex_card = (
                 "╭━━━[ 🛡 عبود تريدينج ]━╮\n"
-                f"┃ 🕳️ <b>ثغرة (دخول فوري • {dur_s // 60}M)</b>\n"
+                f"┃ 🕳️ <b>ثغرة (دخول فوري • {dur_s // 60}M • بدون تدبيل)</b>\n"
                 f"┃ 🏛 <code>{sig_sym_clean}</code>\n"
                 f"┃ ⏱ Expiry  M{dur_s // 60}\n"
                 f"{dir_line}\n"
@@ -7369,7 +7390,7 @@ class AboodControlBot:
             posted_uid = self.enqueue_new_signal(ex_card)
             self.exploit_draft_signal = {}
             exact_candle_start = (int(self.get_server_now() // 60) * 60)
-            log("EXPLOIT_INSTANT_EXEC", f"⚡ تنفيذ فوري لثغرة {sig_sym_clean} ({d['direction'].upper()} | {dur_s // 60}M) دون تأخير!")
+            log("EXPLOIT_INSTANT_EXEC", f"⚡ تنفيذ فوري لثغرة {sig_sym_clean} ({d['direction'].upper()} | {dur_s // 60}M) دون تدبيل!")
             await self.open_trade(
                 real_asset,
                 d["direction"],
