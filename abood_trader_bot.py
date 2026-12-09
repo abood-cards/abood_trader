@@ -6239,7 +6239,8 @@ class AboodControlBot:
 
     async def precision_entry_watcher(self):
         while True:
-            if not self.is_running or (not self.locked_candidates and not self.active_trades and not self.sig_pending_queue and not self.pulse_pending_signal and not self.future_pending_queue and not self.jocker1m_pending_queue and not self.jocker_pending_queue and not self.exploit_pending_queue):
+            has_j1m_work = bool(self.svc_enabled.get("JOCKER1M_1M", False) and (self.jocker1m_pending_queue or any(t.get("source") == "JOCKER1M_1M" for t in self.active_trades)))
+            if (not self.is_running and not has_j1m_work) or (not self.locked_candidates and not self.active_trades and not self.sig_pending_queue and not self.pulse_pending_signal and not self.future_pending_queue and not self.jocker1m_pending_queue and not self.jocker_pending_queue and not self.exploit_pending_queue):
                 await asyncio.sleep(0.02)
                 continue
 
@@ -6286,7 +6287,7 @@ class AboodControlBot:
                 due_trades = [t for t in self.active_trades if (t["close_ts"] - server_now) <= self.entry_lead_seconds]
 
                 for trade in due_trades:
-                    if not self.is_running:
+                    if not self.is_running and trade.get("source") != "JOCKER1M_1M":
                         break
                     if trade in self.active_trades:
                         self.active_trades.remove(trade)
@@ -6588,7 +6589,7 @@ class AboodControlBot:
                 for j1_item in due_j1ms:
                     if j1_item in self.jocker1m_pending_queue:
                         self.jocker1m_pending_queue.remove(j1_item)
-                    if not self.is_running or self.check_and_enforce_limits():
+                    if not self.svc_enabled.get("JOCKER1M_1M", False) or self.check_and_enforce_limits():
                         break
                     asset_1m = self.resolve_signal_asset(j1_item["base_code"], j1_item["is_otc"])
                     if not self.ws or not self.authenticated:
