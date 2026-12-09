@@ -813,6 +813,7 @@ class AboodControlBot:
         self.jocker1m_chat_id = os.getenv("JOCKER1M_CHAT_ID", "2645182427").strip()
         self.jocker1m_pending_queue = []
         self.jocker1m_recent_ids = set()
+        self.jocker1m_session_start_ts = time.time()
         self.jocker1m_stats_date = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
         self.jocker1m_daily_records = []
         self.jocker1m_total_turnover = 0.0
@@ -4001,6 +4002,9 @@ class AboodControlBot:
                                 self._update_selected_account_svc(sv, enabled=new_on)
                                 if new_on:
                                     self.is_running = True
+                                    if sv == "JOCKER1M_1M":
+                                        self.jocker1m_session_start_ts = time.time()
+                                        self.jocker1m_pending_queue.clear()
                                     self.bot_engine_mode = sv
                                     self.selected_service_view = sv
                                     if self.limits_enabled and not self.active_trades:
@@ -4154,6 +4158,8 @@ class AboodControlBot:
                             continue
                         elif data == "cmd_start":
                             self.is_running = True
+                            self.jocker1m_session_start_ts = time.time()
+                            self.jocker1m_pending_queue.clear()
                             self.ui_screen = "GENERAL"
                             self.awaiting_input = None
                             if self.limits_enabled:
@@ -6607,6 +6613,7 @@ class AboodControlBot:
                 self.refresh_mode_state()
 
             if self.jocker1m_pending_queue and self.svc_enabled.get("JOCKER1M_1M", False):
+                self.jocker1m_pending_queue = [j for j in self.jocker1m_pending_queue if (now_utc - j["entry_epoch_utc"]) <= 15.0]
                 due_j1ms = [j for j in self.jocker1m_pending_queue if now_utc >= j["entry_epoch_utc"]]
                 for j1_item in due_j1ms:
                     if j1_item in self.jocker1m_pending_queue:
@@ -7494,12 +7501,17 @@ class AboodControlBot:
 
                         j1m_target_id = self._normalize_chat_id_key(self.jocker1m_chat_id)
                         u_title = ch_title.upper()
+                        u_txt_j1 = txt.upper()
                         is_j1m_ch = bool(
-                            (j1m_target_id and (clean_cid == j1m_target_id or cid.lstrip("-") == j1m_target_id))
-                            or ("JOCKER TRADING" in u_title and "BOT" in u_title)
-                            or ("JOCKER TRADING BOT VIP" in u_title)
+                            (j1m_target_id and (clean_cid == j1m_target_id or cid.lstrip("-") == j1m_target_id or str(getattr(chat, "id", "")).lstrip("-") == j1m_target_id))
+                            or ("JOCKER TRADING" in u_title and ("BOT" in u_title or "VIP" in u_title))
+                            or ("JOCKER TRADING" in u_txt_j1 and ("MINUTES" in u_txt_j1 or "MINUTE" in u_txt_j1) and ("CALL" in u_txt_j1 or "PUT" in u_txt_j1))
                         )
                         if is_j1m_ch:
+                            ev_dt = getattr(event.message, "date", None)
+                            ev_ts = ev_dt.timestamp() if ev_dt else time.time()
+                            if ev_ts < (self.jocker1m_session_start_ts - 2.0):
+                                continue
                             if ch_title and self.svc_channel_names.get("JOCKER1M_1M") != ch_title:
                                 self.svc_channel_names["JOCKER1M_1M"] = ch_title
                                 self._save_bot_state()
@@ -7510,9 +7522,6 @@ class AboodControlBot:
                                     self.jocker1m_recent_ids.clear()
                                 j1_parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
                                 if j1_parsed:
-                                    now_ep_j1 = time.time()
-                                    if j1_parsed["entry_epoch_utc"] < now_ep_j1:
-                                        j1_parsed["entry_epoch_utc"] = now_ep_j1 - 0.05
                                     clean_j1_pair = f"{j1_parsed['base_code']}-OTC" if j1_parsed.get("is_otc") else j1_parsed["base_code"]
                                     d_line1 = "┃ 🔴 <b>PUT DOWN 📉</b>" if j1_parsed["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
                                     j1_card_now = (
@@ -7526,12 +7535,11 @@ class AboodControlBot:
                                     )
                                     j1_uid = self.enqueue_new_signal(j1_card_now)
                                     j1_parsed["signal_uid"] = j1_uid
-                                    if self.svc_enabled.get("JOCKER1M_1M", False):
-                                        self.jocker1m_pending_queue.append(j1_parsed)
-                                        self.jocker1m_pending_queue.sort(key=lambda x: x["entry_epoch_utc"])
-                                        self.refresh_mode_state()
-                                else:
-                                    self.enqueue_new_signal(f"🃏 <b>Jocker1M:</b>\n<code>{html.escape(txt[:400])}</code>")
+                                    self.svc_enabled["JOCKER1M_1M"] = True
+                                    self.jocker1m_pending_queue.append(j1_parsed)
+                                    self.jocker1m_pending_queue.sort(key=lambda x: x["entry_epoch_utc"])
+                                    self.refresh_mode_state()
+                                    log("JOCKER1M_NEW", f"🃏 استلام وإرسال وجدولة إشارة Jocker1M ({clean_j1_pair}) للدخول الساعة {j1_parsed['entry_time_utc3_str']}")
 
                         j_target_id = self._normalize_chat_id_key(self.jocker_chat_id)
                         if j_target_id and clean_cid == j_target_id:
@@ -7647,6 +7655,7 @@ class AboodControlBot:
                         pass
 
     async def run(self):
+        self.jocker1m_session_start_ts = time.time()
         headers = {
             "Origin": "https://pocketoption.com",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
