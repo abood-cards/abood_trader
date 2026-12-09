@@ -2013,17 +2013,27 @@ class AboodControlBot:
 
     def resolve_signal_asset(self, base_code: str, is_otc: bool) -> str:
         """
-        يطابق رمز الزوج القادم من القناة (حقيقي مثل CHFJPY أو OTC مثل EURUSD-OTC)
+        يطابق رمز الزوج القادم من القناة (حقيقي مثل CHFJPY أو OTC مثل EURUSD-OTC / EURUSD-OTCp)
         مع الرمز المفتوح حاليًا على Pocket Option.
         """
-        exact = f"{base_code}_otc" if is_otc else base_code
-        alt = base_code if is_otc else f"{base_code}_otc"
+        clean_base = re.sub(r'[^A-Z0-9]', '', (base_code or "").upper())
+        if not clean_base:
+            clean_base = "EURUSD"
+        exact = f"{clean_base}_otc" if is_otc else clean_base
+        alt = clean_base if is_otc else f"{clean_base}_otc"
         if not self.open_assets:
             return exact
         if exact in self.open_assets:
             return exact
         if alt in self.open_assets:
             return alt
+        # بحث مرن عن أي رمز مفتوح يبدأ باسم الزوج وينتهي بـ _otc إذا كان OTC
+        for sym in self.open_assets:
+            u_sym = sym.upper()
+            if is_otc and u_sym.startswith(clean_base) and ("OTC" in u_sym):
+                return sym
+            if not is_otc and u_sym == clean_base:
+                return sym
         return exact
 
     def get_ws_url(self) -> str:
@@ -6054,7 +6064,9 @@ class AboodControlBot:
         self.trade_seq += 1
         entry_price = self.latest_prices.get(asset)
         now_srv = self.get_server_now()
-        if trade_minute > 0:
+        if trade_source == "JOCKER1M_1M":
+            close_ts = now_srv + float(duration_sec) + SERVER_CLOCK_OFFSET
+        elif trade_minute > 0:
             close_ts = float(trade_minute + duration_sec) + SERVER_CLOCK_OFFSET
         else:
             close_ts = now_srv + duration_sec + MARTINGALE_OFFSET
@@ -6569,25 +6581,12 @@ class AboodControlBot:
                         self.jocker1m_pending_queue.remove(j1_item)
                     if not self.is_running or self.check_and_enforce_limits():
                         break
-                    if (now_utc - j1_item["entry_epoch_utc"]) > 90.0:
-                        log("JOCKER1M_LATE", f"تجاهل إشارة Jocker1M متأخرة: {j1_item.get('raw_pair')} ({j1_item['entry_time_utc3_str']}")
-                        continue
                     asset_1m = self.resolve_signal_asset(j1_item["base_code"], j1_item["is_otc"])
                     if not self.ws or not self.authenticated:
                         log("JOCKER1M_WARN", f"⚠️ تعذر تنفيذ {asset_1m}: اتصال WebSocket أو المصادقة غير جاهزة (ws={bool(self.ws)}, auth={self.authenticated})")
                         continue
                     sig_sym_1m = self.format_signal_symbol(asset_1m)
-                    dir_line_1m = "┃ 🔴 <b>PUT DOWN 📉</b>" if j1_item["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
-                    j1_card = (
-                        "╭━━━[ 🛡 عبود تريدينج ]━╮\n"
-                        "┃ 🃏 <b>Jocker1M (1M)</b>\n"
-                        f"┃ 🏛 <code>{sig_sym_1m}</code>\n"
-                        f"┃ ⏰ Entry  <code>{j1_item['entry_time_utc3_str']}</code> [UTC+3]\n"
-                        "┃ ⏱ Expiry  M1\n"
-                        f"{dir_line_1m}\n"
-                        "╰━━━━━━━━━━━━━━━╯"
-                    )
-                    posted_uid_1m = j1_item.get("signal_uid") or self.enqueue_new_signal(j1_card)
+                    posted_uid_1m = j1_item.get("signal_uid")
                     now_srv_now = self.get_server_now()
                     exact_candle_1m = (int(now_srv_now // 60) * 60)
                     log("JOCKER1M_EXEC", f"🃏 تنفيذ إشارة Jocker1M على {sig_sym_1m} ({j1_item['direction'].upper()}) الساعة {j1_item['entry_time_utc3_str']} | بمبلغ ${self.get_current_entry_base(source='JOCKER1M_1M'):g}")
@@ -7471,7 +7470,10 @@ class AboodControlBot:
                             if j1_key not in self.jocker1m_recent_ids:
                                 self.jocker1m_recent_ids.add(j1_key)
                                 j1_parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
-                                if j1_parsed and j1_parsed["entry_epoch_utc"] >= (time.time() - 120.0):
+                                if j1_parsed and j1_parsed["entry_epoch_utc"] >= (time.time() - 180.0):
+                                    now_ep_j1 = time.time()
+                                    if j1_parsed["entry_epoch_utc"] < now_ep_j1:
+                                        j1_parsed["entry_epoch_utc"] = now_ep_j1 - 0.05
                                     d_line1 = "┃ 🔴 <b>PUT DOWN 📉</b>" if j1_parsed["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
                                     j1_card_now = (
                                         f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
