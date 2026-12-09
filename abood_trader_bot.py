@@ -465,12 +465,19 @@ def parse_exploit_signal_step(text: str, now_utc3: datetime) -> dict | None:
 
 
 def parse_jocker1m_signal(text: str, now_utc3: datetime) -> dict | None:
+    """
+    محلل خدمة Jocker1M المبني على نمط Jocker15M ولكن:
+    - مدة ثابتة 1M (60 ثانية).
+    - سوق OTC فقط (يفرض _otc).
+    - يتجاهل حرف p الأخير في اسم الزوج (مثل AUDCAD-OTCp -> AUDCAD-OTC).
+    - دخول دون أي تأخير عند الوقت المحدد.
+    """
     if not text:
         return None
     u = text.upper()
-    if "CALL" not in u and "PUT" not in u:
+    if "PROFIT" in u or re.search(r"\bLOSS\b", u) or "DAILY RES" in u:
         return None
-    if "PROFIT" in u or re.search(r"\bLOSS\b", u):
+    if "CALL" not in u and "PUT" not in u:
         return None
 
     direction = "call" if "CALL" in u else "put"
@@ -500,21 +507,24 @@ def parse_jocker1m_signal(text: str, now_utc3: datetime) -> dict | None:
     raw_pair = "EURUSD-OTC"
     if pair_m:
         cand = pair_m.group(1).upper().strip()
-        if cand not in ("JOKER", "BOT", "PUT", "CALL", "MINUTES", "MINUTE", "DOWN", "TRADING", "VIP"):
+        if cand not in ("JOKER", "BOT", "PUT", "CALL", "MINUTES", "MINUTE", "DOWN", "UP", "TRADING", "VIP"):
             raw_pair = cand
 
-    clean_p = raw_pair.replace("/", "").replace(" ", "").replace("-", "_")
-    clean_p = re.sub(r'OTC(?:P)$', 'OTC', clean_p)
-    is_otc = "OTC" in clean_p
-    base_code = re.sub(r'_?OTC$', '', clean_p) or "EURUSD"
-    po_symbol = f"{base_code}_otc" if is_otc else base_code
+    no_p = re.sub(r'(OTC)P$', r'\1', raw_pair.strip(), flags=re.IGNORECASE)
+    clean_p = no_p.replace("/", "").replace(" ", "").replace("-", "_")
+    base_code = re.sub(r'_?OTC(?:P)?$', '', clean_p, flags=re.IGNORECASE) or "EURUSD"
+    # سوق OTC فقط
+    is_otc = True
+    po_symbol = f"{base_code}_otc"
 
     target_dt = now_utc3.replace(hour=hh, minute=mm, second=ss, microsecond=0)
-    if (now_utc3 - target_dt).total_seconds() > 50400:
+    if (now_utc3 - target_dt).total_seconds() > 43200:
         target_dt += timedelta(days=1)
+    elif (target_dt - now_utc3).total_seconds() > 43200:
+        target_dt -= timedelta(days=1)
 
     return {
-        "raw_pair": raw_pair,
+        "raw_pair": f"{base_code}-OTC",
         "base_code": base_code,
         "po_symbol": po_symbol,
         "is_otc": is_otc,
@@ -7516,43 +7526,40 @@ class AboodControlBot:
                         if is_j1m_ch:
                             u_raw_j1 = txt.upper()
                             if "PROFIT" in u_raw_j1 or re.search(r"\bLOSS\b", u_raw_j1) or "DAILY RES" in u_raw_j1:
-                                return
+                                continue
                             if ch_title and self.svc_channel_names.get("JOCKER1M_1M") != ch_title:
                                 self.svc_channel_names["JOCKER1M_1M"] = ch_title
                                 self._save_bot_state()
+                            j1_msg_key = f"j1m_{clean_cid}_{event.id}"
+                            if j1_msg_key in self.jocker1m_recent_ids:
+                                continue
                             j1_parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
                             if j1_parsed:
-                                j1_sig_fp = f"{j1_parsed['base_code']}_{j1_parsed['direction']}_{j1_parsed['entry_time_utc3_str']}"
-                                j1_key = f"j1m_{clean_cid}_{j1_sig_fp}"
-                                if j1_key in self.jocker1m_recent_ids:
-                                    return
-                                self.jocker1m_recent_ids.add(j1_key)
-                                if len(self.jocker1m_recent_ids) > 1000:
+                                self.jocker1m_recent_ids.add(j1_msg_key)
+                                if len(self.jocker1m_recent_ids) > 2000:
                                     self.jocker1m_recent_ids.clear()
-                                    now_ts_j1 = time.time()
-                                    if j1_parsed["entry_epoch_utc"] < (now_ts_j1 - 2.0):
-                                        # ضبط وقت الدخول على بداية الدقيقة الحالية أو القادمة مباشرة للتنفيذ الفعلي الدقيق
-                                        cur_min_start = float((int(now_ts_j1) // 60) * 60)
-                                        j1_parsed["entry_epoch_utc"] = cur_min_start if (now_ts_j1 - cur_min_start) <= 1.0 else (cur_min_start + 60.0)
-                                        j1_parsed["entry_time_utc3_str"] = datetime.fromtimestamp(j1_parsed["entry_epoch_utc"], tz=TZ_UTC3).strftime("%H:%M:%S")
-                                    clean_j1_pair = f"{j1_parsed['base_code']}-OTC" if j1_parsed.get("is_otc") else j1_parsed["base_code"]
-                                    d_line1 = "┃ 🔴 <b>PUT DOWN 📉</b>" if j1_parsed["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
-                                    j1_card_now = (
-                                        f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
-                                        f"┃ 🃏 <b>Jocker1M (1M)</b>\n"
-                                        f"┃ 🏛 <code>{clean_j1_pair}</code>\n"
-                                        f"┃ ⏰ Entry  <code>{j1_parsed['entry_time_utc3_str']}</code> [UTC+3]\n"
-                                        f"┃ ⏱ Expiry  M1\n"
-                                        f"{d_line1}\n"
-                                        f"╰━━━━━━━━━━━━━━━╯"
-                                    )
-                                    j1_uid = self.enqueue_new_signal(j1_card_now)
-                                    j1_parsed["signal_uid"] = j1_uid
-                                    self.svc_enabled["JOCKER1M_1M"] = True
-                                    self.jocker1m_pending_queue.append(j1_parsed)
-                                    self.jocker1m_pending_queue.sort(key=lambda x: x["entry_epoch_utc"])
-                                    self.refresh_mode_state()
-                                    log("JOCKER1M_NEW", f"🃏 استلام وإرسال لقناة الشطرنج ({clean_j1_pair}) الساعة {j1_parsed['entry_time_utc3_str']}")
+                                now_ts_j1 = time.time()
+                                if j1_parsed["entry_epoch_utc"] < (now_ts_j1 - 25.0):
+                                    j1_parsed["entry_epoch_utc"] = now_ts_j1
+                                    j1_parsed["entry_time_utc3_str"] = datetime.fromtimestamp(now_ts_j1, tz=TZ_UTC3).strftime("%H:%M:%S")
+                                clean_j1_pair = f"{j1_parsed['base_code']}-OTC"
+                                d_line1 = "┃ 🔴 <b>PUT DOWN 📉</b>" if j1_parsed["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
+                                j1_card_now = (
+                                    f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
+                                    f"┃ 🃏 <b>Jocker1M (1M • OTC)</b>\n"
+                                    f"┃ 🏛 <code>{clean_j1_pair}</code>\n"
+                                    f"┃ ⏰ Entry  <code>{j1_parsed['entry_time_utc3_str']}</code> [UTC+3]\n"
+                                    f"┃ ⏱ Expiry  M1\n"
+                                    f"{d_line1}\n"
+                                    f"╰━━━━━━━━━━━━━━━╯"
+                                )
+                                j1_uid = self.enqueue_new_signal(j1_card_now)
+                                j1_parsed["signal_uid"] = j1_uid
+                                self.svc_enabled["JOCKER1M_1M"] = True
+                                self.jocker1m_pending_queue.append(j1_parsed)
+                                self.jocker1m_pending_queue.sort(key=lambda x: x["entry_epoch_utc"])
+                                self.refresh_mode_state()
+                                log("JOCKER1M_NEW", f"🃏 استلام وإرسال وجدولة Jocker1M ({clean_j1_pair}) للدخول الساعة {j1_parsed['entry_time_utc3_str']} (بدون تأخير)")
 
                         j_target_id = self._normalize_chat_id_key(self.jocker_chat_id)
                         if j_target_id and clean_cid == j_target_id:
