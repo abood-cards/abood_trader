@@ -412,14 +412,14 @@ def parse_exploit_signal_step(text: str, now_utc3: datetime) -> dict | None:
     if any(end_k in u for end_k in ("أنهت جلسة", "انهت جلسة", "انتهت الجلسة", "نهاية الجلسة", "انتهى البث", "SESSION ENDED", "END SESSION")):
         return {"_session_end": True}
 
-    if any(skip_k in u for skip_k in ("إخلاء المسؤولية", "اخلاء المسؤولية", "تحذير المخاطر", "بسم الله", "اللهم بارك", "النتائج", "WIN", "LOSS")):
-        if not re.search(r'\b[A-Z]{6}\b', u) and not re.search(r'\b\d{1,2}\s*M\b', u):
+    if any(skip_k in u for skip_k in ("إخلاء المسؤولية", "اخلاء المسؤولية", "تحذير المخاطر", "اللهم بارك", "WIN", "LOSS")):
+        if not re.search(r'\b[A-Z]{3}[\s/_-]?[A-Z]{3}\b', u) and not re.search(r'\b\d{1,2}\s*M\b', u):
             return None
 
-    pair_m = re.search(r'\b([A-Z]{6}(?:[\s\-_]*OTC)?)\b', u)
+    pair_m = re.search(r'\b(#?[A-Z]{3}[\s/_-]?[A-Z]{3}(?:[\s\-_]*OTC)?)\b', u)
     raw_pair = ""
     if pair_m:
-        cand = pair_m.group(1).upper().replace(" ", "").replace("-", "_")
+        cand = pair_m.group(1).upper().replace("/", "").replace(" ", "").replace("-", "_")
         if "OTC" in cand:
             return {"_otc_skipped": True}
         if cand not in ("PUT", "CALL", "SELL", "BUY", "JOKER", "BOT", "UTC", "WIN", "LOSS"):
@@ -6026,7 +6026,7 @@ class AboodControlBot:
         trade_source: str = "CHESS",
         duration_sec: int = TRADE_DURATION
     ):
-        if not self.ws or not self.authenticated or (not self.is_running and trade_source != "JOCKER1M_1M"):
+        if not self.ws or not self.authenticated or (not self.is_running and trade_source not in ("JOCKER1M_1M", "EXPLOITS")):
             return
 
         if self.check_and_enforce_limits():
@@ -6230,7 +6230,10 @@ class AboodControlBot:
 
     async def precision_entry_watcher(self):
         while True:
-            has_j1m_work = bool(self.svc_enabled.get("JOCKER1M_1M", False) and (self.jocker1m_pending_queue or any(t.get("source") == "JOCKER1M_1M" for t in self.active_trades)))
+            has_j1m_work = bool(
+                (self.svc_enabled.get("JOCKER1M_1M", False) and (self.jocker1m_pending_queue or any(t.get("source") == "JOCKER1M_1M" for t in self.active_trades)))
+                or (self.svc_enabled.get("EXPLOITS", False) and any(t.get("source") == "EXPLOITS" for t in self.active_trades))
+            )
             if (not self.is_running and not has_j1m_work) or (not self.locked_candidates and not self.active_trades and not self.sig_pending_queue and not self.pulse_pending_signal and not self.future_pending_queue and not self.jocker1m_pending_queue and not self.jocker_pending_queue and not self.exploit_pending_queue):
                 await asyncio.sleep(0.02)
                 continue
@@ -6278,7 +6281,7 @@ class AboodControlBot:
                 due_trades = [t for t in self.active_trades if (t["close_ts"] - server_now) <= self.entry_lead_seconds]
 
                 for trade in due_trades:
-                    if not self.is_running and trade.get("source") != "JOCKER1M_1M":
+                    if not self.is_running and trade.get("source") not in ("JOCKER1M_1M", "EXPLOITS"):
                         break
                     if trade in self.active_trades:
                         self.active_trades.remove(trade)
@@ -7302,7 +7305,7 @@ class AboodControlBot:
             self.exploit_draft_signal = {}
             return
 
-        if not self.svc_enabled.get("EXPLOITS", False) or not self.is_running:
+        if not self.svc_enabled.get("EXPLOITS", False):
             return
 
         if parsed.get("base_code"):
@@ -7475,7 +7478,7 @@ class AboodControlBot:
                             if j1_key not in self.jocker1m_recent_ids:
                                 self.jocker1m_recent_ids.add(j1_key)
                                 j1_parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
-                                if j1_parsed and j1_parsed["entry_epoch_utc"] >= (time.time() - 180.0):
+                                if j1_parsed:
                                     now_ep_j1 = time.time()
                                     if j1_parsed["entry_epoch_utc"] < now_ep_j1:
                                         j1_parsed["entry_epoch_utc"] = now_ep_j1 - 0.05
