@@ -737,7 +737,7 @@ class AboodControlBot:
         self.future_base_amount = 1.0
         self.future_mtg_steps = 1  # تدبيلة واحدة افتراضيًا كما طلبت
         self.future_mtg_multiplier = 2.0
-        self.future_entry_delay = 0.25
+        self.future_entry_delay = 0.0
         self.future_pending_queue = []
         self.future_stats_date = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
         self.future_daily_records = []
@@ -750,6 +750,15 @@ class AboodControlBot:
         self.future_win_limit_enabled = False
         self.future_win_target_total = 4
         self.future_win_remaining = 4
+        self.future_loss_penalty = 3
+        self.jocker_win_limit_enabled = False
+        self.jocker_win_target_total = 4
+        self.jocker_win_remaining = 4
+        self.jocker_loss_penalty = 3
+        self.jocker1m_win_limit_enabled = False
+        self.jocker1m_win_target_total = 4
+        self.jocker1m_win_remaining = 4
+        self.jocker1m_loss_penalty = 3
         self.last_future_analyzed_trades = []
         self.last_future_analyzed_range = ""
         self.jocker_range_start_str = "01/11/2026"
@@ -801,7 +810,7 @@ class AboodControlBot:
         self.jocker1m_base_amount = 1.0
         self.jocker1m_mtg_steps = 1
         self.jocker1m_mtg_multiplier = 2.0
-        self.jocker1m_entry_delay = 0.25
+        self.jocker1m_entry_delay = 0.0
         self.jocker1m_chat_id = os.getenv("JOCKER1M_CHAT_ID", "2645182427").strip()
         self.jocker1m_pending_queue = []
         self.jocker1m_recent_ids = set()
@@ -815,7 +824,7 @@ class AboodControlBot:
         self.jocker_base_amount = 1.0
         self.jocker_mtg_steps = 1
         self.jocker_mtg_multiplier = 2.0
-        self.jocker_entry_delay = 0.25
+        self.jocker_entry_delay = 0.0
         self.jocker_chat_id = os.getenv("JOCKER15M_CHAT_ID", "-1003386981622").strip()
         self.jocker_pending_queue = []
         self.jocker_recent_ids = set()
@@ -827,7 +836,7 @@ class AboodControlBot:
         self.exploit_base_amount = 1.0
         self.exploit_mtg_steps = 1
         self.exploit_mtg_multiplier = 2.0
-        self.exploit_entry_delay = 0.25
+        self.exploit_entry_delay = 0.0
         self.exploit_chat_id = os.getenv("EXPLOITS_CHAT_ID", "3876033893").strip()
         self.exploit_session_active = False
         self.exploit_draft_signal = {}
@@ -1023,10 +1032,19 @@ class AboodControlBot:
                 self.future_base_amount = float(st.get("future_base_amount", 10.0))
                 self.future_mtg_steps = int(st.get("future_mtg_steps", 1))
                 self.future_mtg_multiplier = float(st.get("future_mtg_multiplier", 2.0))
-                self.future_entry_delay = float(st.get("future_entry_delay", 0.25))
+                self.future_entry_delay = float(st.get("future_entry_delay", 0.0))
                 self.future_win_limit_enabled = bool(st.get("future_win_limit_enabled", False))
                 self.future_win_target_total = int(st.get("future_win_target_total", 4))
                 self.future_win_remaining = int(st.get("future_win_remaining", self.future_win_target_total))
+                self.future_loss_penalty = int(st.get("future_loss_penalty", 3))
+                self.jocker_win_limit_enabled = bool(st.get("jocker_win_limit_enabled", False))
+                self.jocker_win_target_total = int(st.get("jocker_win_target_total", 4))
+                self.jocker_win_remaining = int(st.get("jocker_win_remaining", self.jocker_win_target_total))
+                self.jocker_loss_penalty = int(st.get("jocker_loss_penalty", 3))
+                self.jocker1m_win_limit_enabled = bool(st.get("jocker1m_win_limit_enabled", False))
+                self.jocker1m_win_target_total = int(st.get("jocker1m_win_target_total", 4))
+                self.jocker1m_win_remaining = int(st.get("jocker1m_win_remaining", self.jocker1m_win_target_total))
+                self.jocker1m_loss_penalty = int(st.get("jocker1m_loss_penalty", 3))
                 if st.get("future_channel_id"):
                     self.future_channel_id = str(st["future_channel_id"]).strip()
                 if st.get("future_range_start_str"):
@@ -1062,13 +1080,13 @@ class AboodControlBot:
                 self.jocker_base_amount = float(st.get("jocker_base_amount", 10.0))
                 self.jocker_mtg_steps = int(st.get("jocker_mtg_steps", 1))
                 self.jocker_mtg_multiplier = float(st.get("jocker_mtg_multiplier", 2.0))
-                self.jocker_entry_delay = float(st.get("jocker_entry_delay", 0.25))
+                self.jocker_entry_delay = float(st.get("jocker_entry_delay", 0.0))
                 if st.get("jocker_chat_id"):
                     self.jocker_chat_id = str(st["jocker_chat_id"]).strip()
                 self.jocker1m_base_amount = float(st.get("jocker1m_base_amount", 10.0))
                 self.jocker1m_mtg_steps = int(st.get("jocker1m_mtg_steps", 1))
                 self.jocker1m_mtg_multiplier = float(st.get("jocker1m_mtg_multiplier", 2.0))
-                self.jocker1m_entry_delay = float(st.get("jocker1m_entry_delay", 0.25))
+                self.jocker1m_entry_delay = float(st.get("jocker1m_entry_delay", 0.0))
                 if st.get("jocker1m_chat_id"):
                     self.jocker1m_chat_id = str(st["jocker1m_chat_id"]).strip()
                 if st.get("jocker1m_stats_date") == today_str:
@@ -1126,6 +1144,15 @@ class AboodControlBot:
                     "future_win_limit_enabled": self.future_win_limit_enabled,
                     "future_win_target_total": self.future_win_target_total,
                     "future_win_remaining": self.future_win_remaining,
+                    "future_loss_penalty": self.future_loss_penalty,
+                    "jocker_win_limit_enabled": self.jocker_win_limit_enabled,
+                    "jocker_win_target_total": self.jocker_win_target_total,
+                    "jocker_win_remaining": self.jocker_win_remaining,
+                    "jocker_loss_penalty": self.jocker_loss_penalty,
+                    "jocker1m_win_limit_enabled": self.jocker1m_win_limit_enabled,
+                    "jocker1m_win_target_total": self.jocker1m_win_target_total,
+                    "jocker1m_win_remaining": self.jocker1m_win_remaining,
+                    "jocker1m_loss_penalty": self.jocker1m_loss_penalty,
                     "future_channel_id": self.future_channel_id,
                     "future_range_start_str": self.future_range_start_str,
                     "future_range_end_str": self.future_range_end_str,
@@ -2125,6 +2152,16 @@ class AboodControlBot:
                     {"text": f"⏱ التأخير (+{self.jocker_entry_delay:g}ث)", "callback_data": "set_jocker_delay"}
                 ],
                 [
+                    {
+                        "text": f"🎯 هدف الرابحة: {'🟢' if self.jocker_win_limit_enabled else '🔴'} ({self.jocker_win_remaining}/{self.jocker_win_target_total})",
+                        "callback_data": "toggle_jocker_win_limit"
+                    },
+                    {
+                        "text": f"🔢 الهدف ({self.jocker_win_target_total}) / +{self.jocker_loss_penalty}",
+                        "callback_data": "set_jocker_win_target"
+                    }
+                ],
+                [
                     {"text": "📢 قناة Jocker15M", "callback_data": "set_jocker_chat"},
                     {"text": f"📋 المجدولة ({len(self.jocker_pending_queue)})", "callback_data": "jocker_view_queue"}
                 ],
@@ -2142,6 +2179,16 @@ class AboodControlBot:
                 [
                     {"text": f"✖️ المضاعف ({j1mult_lbl})", "callback_data": "set_jocker1m_mult"},
                     {"text": f"⏱ التأخير (+{self.jocker1m_entry_delay:g}ث)", "callback_data": "set_jocker1m_delay"}
+                ],
+                [
+                    {
+                        "text": f"🎯 هدف الرابحة: {'🟢' if self.jocker1m_win_limit_enabled else '🔴'} ({self.jocker1m_win_remaining}/{self.jocker1m_win_target_total})",
+                        "callback_data": "toggle_jocker1m_win_limit"
+                    },
+                    {
+                        "text": f"🔢 الهدف ({self.jocker1m_win_target_total}) / +{self.jocker1m_loss_penalty}",
+                        "callback_data": "set_jocker1m_win_target"
+                    }
                 ],
                 [
                     {"text": "📢 قناة Jocker1M", "callback_data": "set_jocker1m_chat"},
@@ -2184,7 +2231,7 @@ class AboodControlBot:
                         "callback_data": "toggle_future_win_limit"
                     },
                     {
-                        "text": "🔢 تعديل الهدف",
+                        "text": f"🔢 الهدف ({self.future_win_target_total}) / +{self.future_loss_penalty}",
                         "callback_data": "set_future_win_target"
                     }
                 ],
@@ -2240,7 +2287,6 @@ class AboodControlBot:
             [mk_svc_btn("CHESS"), mk_svc_btn("FUTURE")],
             [mk_svc_btn("JOCKER15M"), mk_svc_btn("JOCKER1M_1M")],
             [mk_svc_btn("EXPLOITS"), cur_svc_toggle],
-            [cur_svc_toggle],
             [p_filt_toggle_btn, p_filt_set_btn],
             *svc_specific_rows,
             [limits_btn, boost_btn],
@@ -3812,6 +3858,32 @@ class AboodControlBot:
                             self.awaiting_input = "PULSE_DELAY"
                             await self.send_admin("⏱ أرسل تأخير الدخول الإضافي بالثواني (مثال: <code>0.35</code> أو <code>0.45</code>):")
                             continue
+                        elif data == "toggle_jocker_win_limit":
+                            self.jocker_win_limit_enabled = not self.jocker_win_limit_enabled
+                            if self.jocker_win_limit_enabled and self.jocker_win_remaining <= 0:
+                                self.jocker_win_remaining = max(1, int(self.jocker_win_target_total))
+                            self._save_bot_state()
+                        elif data == "set_jocker_win_target":
+                            self.awaiting_input = "JOCKER_WIN_TARGET"
+                            await self.send_admin(
+                                "🔢 أرسل الآن <b>هدف الصفقات الرابحة</b> ثم <b>عدد الصفقات المضافة عند الخسارة</b> لـ <b>Jocker15M</b>:\n"
+                                "• مثال: <code>4 3</code> (الهدف 4 صفقات رابحة، وعند الخسارة يزيد +3)\n"
+                                "• أو <code>4 4</code> (الهدف 4 صفقات رابحة، وعند الخسارة يزيد +4):"
+                            )
+                            continue
+                        elif data == "toggle_jocker1m_win_limit":
+                            self.jocker1m_win_limit_enabled = not self.jocker1m_win_limit_enabled
+                            if self.jocker1m_win_limit_enabled and self.jocker1m_win_remaining <= 0:
+                                self.jocker1m_win_remaining = max(1, int(self.jocker1m_win_target_total))
+                            self._save_bot_state()
+                        elif data == "set_jocker1m_win_target":
+                            self.awaiting_input = "JOCKER1M_WIN_TARGET"
+                            await self.send_admin(
+                                "🔢 أرسل الآن <b>هدف الصفقات الرابحة</b> ثم <b>عدد الصفقات المضافة عند الخسارة</b> لـ <b>Jocker1M</b>:\n"
+                                "• مثال: <code>4 3</code> (الهدف 4 صفقات رابحة، وعند الخسارة يزيد +3)\n"
+                                "• أو <code>4 4</code> (الهدف 4 صفقات رابحة، وعند الخسارة يزيد +4):"
+                            )
+                            continue
                         elif data == "toggle_future_win_limit":
                             self.future_win_limit_enabled = not self.future_win_limit_enabled
                             if self.future_win_limit_enabled and self.future_win_remaining <= 0:
@@ -3820,8 +3892,9 @@ class AboodControlBot:
                         elif data == "set_future_win_target":
                             self.awaiting_input = "FUTURE_WIN_TARGET"
                             await self.send_admin(
-                                "🔢 أرسل الآن <b>عدد الصفقات الرابحة المطلوبة</b> في الإشارات المستقبلية (مثال: <code>4</code>):\n"
-                                "<i>(عند كل صفقة رابحة ينقص 1، وعند كل خسارة يُضاف +3 على المتبقي حتى يصل إلى 0 ويتوقف تلقائيًا)</i>"
+                                "🔢 أرسل الآن <b>هدف الصفقات الرابحة</b> ثم <b>الزيادة عند الخسارة</b> في المستقبلية:\n"
+                                "• مثال: <code>4 3</code> (الهدف 4 رابحة، وعند الخسارة يزيد +3)\n"
+                                "• أو <code>4 4</code> (الهدف 4 رابحة، وعند الخسارة يزيد +4):"
                             )
                             continue
                         elif data == "future_add_batch":
@@ -4938,23 +5011,41 @@ class AboodControlBot:
                         elif self.awaiting_input == "FUTURE_BATCH_INPUT":
                             await self.ingest_future_signals_text(text)
                             continue
-                        elif self.awaiting_input == "FUTURE_WIN_TARGET":
+                        elif self.awaiting_input in ("FUTURE_WIN_TARGET", "JOCKER_WIN_TARGET", "JOCKER1M_WIN_TARGET"):
                             try:
-                                wt = int(text.strip())
-                                if 1 <= wt <= 200:
-                                    self.future_win_target_total = wt
-                                    self.future_win_remaining = wt
-                                    self.future_win_limit_enabled = True
+                                parts = [int(x) for x in text.replace("-", " ").replace("/", " ").split()]
+                                wt = parts[0]
+                                pen = parts[1] if len(parts) >= 2 else 3
+                                if 1 <= wt <= 200 and 0 <= pen <= 50:
+                                    if self.awaiting_input == "FUTURE_WIN_TARGET":
+                                        self.future_win_target_total = wt
+                                        self.future_win_remaining = wt
+                                        self.future_loss_penalty = pen
+                                        self.future_win_limit_enabled = True
+                                        lbl = "المستقبلية"
+                                    elif self.awaiting_input == "JOCKER_WIN_TARGET":
+                                        self.jocker_win_target_total = wt
+                                        self.jocker_win_remaining = wt
+                                        self.jocker_loss_penalty = pen
+                                        self.jocker_win_limit_enabled = True
+                                        lbl = "Jocker15M"
+                                    else:
+                                        self.jocker1m_win_target_total = wt
+                                        self.jocker1m_win_remaining = wt
+                                        self.jocker1m_loss_penalty = pen
+                                        self.jocker1m_win_limit_enabled = True
+                                        lbl = "Jocker1M"
                                     self._save_bot_state()
                                     self.awaiting_input = None
                                     await self.send_admin(
-                                        f"✅ تم تفعيل <b>حد الصفقات الرابحة للمستقبلية</b> بـ <b>{wt}</b> صفقات (المتبقي الآن: <b>{wt}</b>).",
+                                        f"✅ تم تفعيل <b>حد الصفقات الرابحة لـ {lbl}</b>:\n"
+                                        f"🏆 <b>الهدف:</b> <code>{wt}</code> صفقات رابحة | ➕ <b>الزيادة عند الخسارة:</b> <code>+{pen}</code> صفقات.",
                                         self.build_main_keyboard()
                                     )
                                 else:
-                                    await self.send_admin("⚠️ أدخل رقمًا بين 1 و 200 (مثال: <code>4</code>):")
-                            except ValueError:
-                                await self.send_admin("⚠️ أرسل رقمًا صحيحًا (مثال: <code>4</code>):")
+                                    await self.send_admin("⚠️ أدخل أرقامًا صحيحة (مثال: <code>4 3</code> أو <code>4 4</code>):")
+                            except Exception:
+                                await self.send_admin("⚠️ أرسل الهدف وزيادة الخسارة (مثال: <code>4 3</code> أو <code>4 4</code>):")
                         elif self.awaiting_input == "FUTURE_BASE_AMOUNT":
                             try:
                                 val = float(text.replace("$", ""))
@@ -6073,32 +6164,56 @@ class AboodControlBot:
 
         return "LOSS"
 
-    def _handle_future_win_goal_step(self, is_win: bool):
-        if not self.future_win_limit_enabled:
+    def _handle_service_win_goal_step(self, svc_code: str, is_win: bool):
+        if svc_code == "FUTURE":
+            en, rem_attr, tgt_attr, pen_attr, q_ref, label_ar = (
+                self.future_win_limit_enabled, "future_win_remaining", "future_win_target_total", "future_loss_penalty", self.future_pending_queue, "المستقبلية"
+            )
+        elif svc_code == "JOCKER15M":
+            en, rem_attr, tgt_attr, pen_attr, q_ref, label_ar = (
+                self.jocker_win_limit_enabled, "jocker_win_remaining", "jocker_win_target_total", "jocker_loss_penalty", self.jocker_pending_queue, "Jocker15M"
+            )
+        elif svc_code == "JOCKER1M_1M":
+            en, rem_attr, tgt_attr, pen_attr, q_ref, label_ar = (
+                self.jocker1m_win_limit_enabled, "jocker1m_win_remaining", "jocker1m_win_target_total", "jocker1m_loss_penalty", self.jocker1m_pending_queue, "Jocker1M"
+            )
+        else:
             return
+
+        if not en:
+            return
+
+        cur_rem = int(getattr(self, rem_attr, 0))
+        pen_val = int(getattr(self, pen_attr, 3))
+
         if is_win:
-            self.future_win_remaining = max(0, int(self.future_win_remaining) - 1)
+            cur_rem = max(0, cur_rem - 1)
+            setattr(self, rem_attr, cur_rem)
             self._save_bot_state()
-            log("FUT_WIN_GOAL", f"🎯 ربح صفقة مستقبلية -> المتبقي للهدف: {self.future_win_remaining}")
-            if self.future_win_remaining <= 0:
-                self.svc_enabled["FUTURE"] = False
-                self.future_pending_queue.clear()
+            log("SVC_WIN_GOAL", f"🎯 ربح صفقة [{label_ar}] -> المتبقي للهدف: {cur_rem}")
+            if cur_rem <= 0:
+                self.svc_enabled[svc_code] = False
+                acc = self._get_target_cfg_account()
+                acc.setdefault("cfg", {}).setdefault("services", {})[svc_code] = False
+                q_ref.clear()
                 self.refresh_mode_state()
+                self._save_accounts_storage()
                 self._save_bot_state()
-                log("FUT_WIN_GOAL_DONE", "✅ تم تحقيق حد الصفقات الرابحة للمستقبلية — إيقاف خدمة المستقبلية تلقائيًا.")
+                log("SVC_WIN_GOAL_DONE", f"✅ تم تحقيق حد الصفقات الرابحة لـ [{label_ar}] — إيقاف الخدمة تلقائيًا.")
                 asyncio.create_task(self.send_admin(
-                    f"🎯 <b>تم تحقيق حد الصفقات الرابحة للمستقبلية بنجاح ✅</b>\n"
+                    f"🎯 <b>تم تحقيق حد الصفقات الرابحة لخدمة {label_ar} بنجاح ✅</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"🏆 تم الوصول إلى <b>0</b> صفقات متبقية، وتم <b>إيقاف خدمة المستقبلية</b> تلقائيًا.",
+                    f"🏆 تم الوصول إلى <b>0</b> صفقات متبقية، وتم <b>إيقاف خدمة {label_ar}</b> تلقائيًا.",
                     self.build_main_keyboard()
                 ))
         else:
-            self.future_win_remaining = int(self.future_win_remaining) + 3
+            cur_rem = cur_rem + pen_val
+            setattr(self, rem_attr, cur_rem)
             self._save_bot_state()
-            log("FUT_WIN_GOAL", f"⚠️ خسارة صفقة مستقبلية -> تمت إضافة +3 صفقات، المتبقي الآن: {self.future_win_remaining}")
+            log("SVC_WIN_GOAL", f"⚠️ خسارة صفقة [{label_ar}] -> تمت إضافة +{pen_val} صفقات، المتبقي الآن: {cur_rem}")
             asyncio.create_task(self.send_admin(
-                f"⚠️ <b>خسارة صفقة مستقبلية — تمت إضافة +3 صفقات للهدف</b>\n"
-                f"📉 العدد المتبقي الآن لتحقيق الهدف: <b>{self.future_win_remaining}</b> صفقات رابحة."
+                f"⚠️ <b>خسارة صفقة {label_ar} — تمت إضافة +{pen_val} صفقات للهدف</b>\n"
+                f"📉 العدد المتبقي الآن لتحقيق الهدف: <b>{cur_rem}</b> صفقات رابحة."
             ))
 
     async def precision_entry_watcher(self):
@@ -6184,8 +6299,8 @@ class AboodControlBot:
                     # أ) حالة الربح (WIN)
                     if result == "WIN":
                         self.record_trade_outcome(sig_sym, is_win=True, attempt_num=attempt_num, trade_source=t_source)
-                        if t_source == "FUTURE":
-                            self._handle_future_win_goal_step(is_win=True)
+                        if t_source in ("FUTURE", "JOCKER15M", "JOCKER1M_1M"):
+                            self._handle_service_win_goal_step(t_source, is_win=True)
                         win_msg = (
                             f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
                             f"┃ 🏛 <code>{sig_sym}</code>\n"
@@ -6270,8 +6385,8 @@ class AboodControlBot:
                             )
                         else:
                             self.record_trade_outcome(sig_sym, is_win=False, attempt_num=attempt_num, trade_source=t_source)
-                            if t_source == "FUTURE":
-                                self._handle_future_win_goal_step(is_win=False)
+                            if t_source in ("FUTURE", "JOCKER15M", "JOCKER1M_1M"):
+                                self._handle_service_win_goal_step(t_source, is_win=False)
                             loss_msg = (
                                 f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
                                 f"┃ 🏛 <code>{sig_sym}</code>\n"
