@@ -2109,13 +2109,12 @@ class AboodControlBot:
         acc_sv = acc.get("cfg", {}).get("services", {})
 
         mk_svc_btn = lambda code: {
-            "text": f"{'🟢' if self.svc_enabled.get(code, False) else '🔴'} {'▶ ' if self.selected_service_view == code else ''}{svc_titles[code]}",
+            "text": f"{'🟢' if acc_sv.get(code, self.svc_enabled.get(code)) else '🔴'} {'▶ ' if self.selected_service_view == code else ''}{svc_titles[code]}",
             "callback_data": f"select_svc_view_{code}"
         }
 
         cur_view = self.selected_service_view if self.selected_service_view in svc_titles else "CHESS"
-        cur_amt, cur_stp, cur_mlt, _ = self._get_acc_svc_config_snapshot(acc, cur_view)
-        cur_svc_on = bool(self.svc_enabled.get(cur_view, False))
+        cur_amt, cur_stp, cur_mlt, cur_svc_on = self._get_acc_svc_config_snapshot(acc, cur_view)
         cur_svc_toggle = {
             "text": f"{'⏹ إيقاف' if cur_svc_on else '▶️ تشغيل'} {svc_titles[cur_view]}",
             "callback_data": f"toggle_svc_run_{cur_view}"
@@ -3459,16 +3458,10 @@ class AboodControlBot:
         ms = cfg.get("mtg_steps", {})
         mm = cfg.get("mtg_mult", {})
         sv = cfg.get("services", {})
-        if svc_key == "JOCKER1M_1M":
-            amt = float(self.jocker1m_base_amount)
-            steps = int(self.jocker1m_mtg_steps)
-            mult = float(self.jocker1m_mtg_multiplier)
-            on = bool(self.svc_enabled.get("JOCKER1M_1M", False))
-        else:
-            amt = float(ba.get(svc_key, self.base_amount if svc_key == "CHESS" else (self.future_base_amount if svc_key == "FUTURE" else (self.jocker_base_amount if svc_key == "JOCKER15M" else self.exploit_base_amount))))
-            steps = int(ms.get(svc_key, self.global_steps if svc_key == "CHESS" else (self.future_mtg_steps if svc_key == "FUTURE" else (self.jocker_mtg_steps if svc_key == "JOCKER15M" else self.exploit_mtg_steps))))
-            mult = float(mm.get(svc_key, 2.0 if svc_key == "CHESS" else (self.future_mtg_multiplier if svc_key == "FUTURE" else (self.jocker_mtg_multiplier if svc_key == "JOCKER15M" else self.exploit_mtg_multiplier))))
-            on = bool(sv.get(svc_key, self.svc_enabled.get(svc_key, False)))
+        amt = float(ba.get(svc_key, self.base_amount if svc_key == "CHESS" else (self.future_base_amount if svc_key == "FUTURE" else (self.jocker_base_amount if svc_key == "JOCKER15M" else self.exploit_base_amount))))
+        steps = int(ms.get(svc_key, self.global_steps if svc_key == "CHESS" else (self.future_mtg_steps if svc_key == "FUTURE" else (self.jocker_mtg_steps if svc_key == "JOCKER15M" else self.exploit_mtg_steps))))
+        mult = float(mm.get(svc_key, 2.0 if svc_key == "CHESS" else (self.future_mtg_multiplier if svc_key == "FUTURE" else (self.jocker_mtg_multiplier if svc_key == "JOCKER15M" else self.exploit_mtg_multiplier))))
+        on = bool(sv.get(svc_key, True))
         return amt, steps, mult, on
 
     def format_dashboard_text(self) -> str:
@@ -3476,7 +3469,6 @@ class AboodControlBot:
             "CHESS": "♟ الشطرنج",
             "FUTURE": "🗓️ المستقبلية",
             "JOCKER15M": "🃏 Jocker15M",
-            "JOCKER1M_1M": "🃏 Jocker1M",
             "EXPLOITS": "🕳️ الثغرات",
         }
         acc = self._get_target_cfg_account()
@@ -3996,9 +3988,9 @@ class AboodControlBot:
                         elif data.startswith("toggle_svc_run_"):
                             sv = data.replace("toggle_svc_run_", "")
                             if sv in self.svc_enabled:
-                                cur_on = bool(self.svc_enabled.get(sv, False))
+                                acc = self._get_target_cfg_account()
+                                cur_on = bool(acc.get("cfg", {}).get("services", {}).get(sv, self.svc_enabled[sv]))
                                 new_on = not cur_on
-                                self.svc_enabled[sv] = new_on
                                 self._update_selected_account_svc(sv, enabled=new_on)
                                 if new_on:
                                     self.is_running = True
@@ -4006,7 +3998,6 @@ class AboodControlBot:
                                     self.selected_service_view = sv
                                     if self.limits_enabled and not self.active_trades:
                                         self.capture_start_balance_on_run()
-                                self._save_bot_state()
                         elif data.startswith("toggle_svc_payout_"):
                             sv = data.replace("toggle_svc_payout_", "")
                             if sv in self.svc_payout_filter_enabled:
@@ -7262,7 +7253,9 @@ class AboodControlBot:
         s = (raw_cid or "").strip()
         if s.startswith("-100"):
             return s[4:]
-        return s.lstrip("-")
+        if s.startswith("-"):
+            return s[1:]
+        return s
 
     async def process_exploit_channel_message(self, text: str):
         if not text:
@@ -7468,11 +7461,9 @@ class AboodControlBot:
                                 self._save_bot_state()
                             await self.process_exploit_channel_message(txt)
 
-                        j1m_raw_cfg = (self.jocker1m_chat_id or "").strip()
-                        j1m_target_id = self._normalize_chat_id_key(j1m_raw_cfg)
-                        raw_cid_clean = cid.lstrip("-")
+                        j1m_target_id = self._normalize_chat_id_key(self.jocker1m_chat_id)
                         is_j1m_ch = bool(
-                            (j1m_target_id and (clean_cid == j1m_target_id or raw_cid_clean == j1m_target_id))
+                            (j1m_target_id and (clean_cid == j1m_target_id or cid.lstrip("-") == j1m_target_id))
                             or ("JOCKER TRADING BOT VIP" in ch_title.upper())
                         )
                         if is_j1m_ch:
@@ -7484,7 +7475,10 @@ class AboodControlBot:
                             if j1_key not in self.jocker1m_recent_ids:
                                 self.jocker1m_recent_ids.add(j1_key)
                                 j1_parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
-                                if j1_parsed:
+                                if j1_parsed and j1_parsed["entry_epoch_utc"] >= (time.time() - 180.0):
+                                    now_ep_j1 = time.time()
+                                    if j1_parsed["entry_epoch_utc"] < now_ep_j1:
+                                        j1_parsed["entry_epoch_utc"] = now_ep_j1 - 0.05
                                     clean_j1_pair = f"{j1_parsed['base_code']}-OTC" if j1_parsed.get("is_otc") else j1_parsed["base_code"]
                                     d_line1 = "┃ 🔴 <b>PUT DOWN 📉</b>" if j1_parsed["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
                                     j1_card_now = (
@@ -7498,13 +7492,9 @@ class AboodControlBot:
                                     )
                                     j1_uid = self.enqueue_new_signal(j1_card_now)
                                     j1_parsed["signal_uid"] = j1_uid
-                                    now_ep_j1 = time.time()
-                                    if j1_parsed["entry_epoch_utc"] < now_ep_j1:
-                                        j1_parsed["entry_epoch_utc"] = now_ep_j1 - 0.05
                                     self.jocker1m_pending_queue.append(j1_parsed)
                                     self.jocker1m_pending_queue.sort(key=lambda x: x["entry_epoch_utc"])
                                     self.refresh_mode_state()
-                                    log("JOCKER1M_QUEUED", f"🃏 استلام وإرسال Jocker1M ({clean_j1_pair}) الساعة {j1_parsed['entry_time_utc3_str']}")
 
                         j_target_id = self._normalize_chat_id_key(self.jocker_chat_id)
                         if j_target_id and clean_cid == j_target_id:
