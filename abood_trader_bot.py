@@ -7509,17 +7509,17 @@ class AboodControlBot:
                         )
                         if is_j1m_ch:
                             if getattr(event, "message_edited", False) or getattr(event, "edit_date", None):
-                                continue
+                                return
                             u_raw_j1 = txt.upper()
                             if "PROFIT" in u_raw_j1 or "LOSS" in u_raw_j1 or "DAILY RES" in u_raw_j1:
-                                continue
+                                return
                             ev_dt = getattr(event.message, "date", None)
                             ev_ts = ev_dt.timestamp() if ev_dt else time.time()
                             now_ts_j1 = time.time()
                             if ev_ts < (self.jocker1m_session_start_ts + 1.0):
-                                continue
+                                return
                             if (now_ts_j1 - ev_ts) > 25.0:
-                                continue
+                                return
                             if ch_title and self.svc_channel_names.get("JOCKER1M_1M") != ch_title:
                                 self.svc_channel_names["JOCKER1M_1M"] = ch_title
                                 self._save_bot_state()
@@ -7532,7 +7532,7 @@ class AboodControlBot:
                                 if j1_parsed:
                                     diff_entry = j1_parsed["entry_epoch_utc"] - now_ts_j1
                                     if diff_entry < -15.0 or diff_entry > 900.0:
-                                        continue
+                                        return
                                     clean_j1_pair = f"{j1_parsed['base_code']}-OTC" if j1_parsed.get("is_otc") else j1_parsed["base_code"]
                                     d_line1 = "┃ 🔴 <b>PUT DOWN 📉</b>" if j1_parsed["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
                                     j1_card_now = (
