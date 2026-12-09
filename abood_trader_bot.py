@@ -5541,8 +5541,12 @@ class AboodControlBot(
                         txt = (event.raw_text or "").strip()
                         if not txt:
                             return
-                        chat = await event.get_chat()
                         raw_ev_cid = getattr(event, "chat_id", None)
+                        chat = None
+                        try:
+                            chat = await event.get_chat()
+                        except Exception:
+                            chat = None
                         cid = str(raw_ev_cid if raw_ev_cid is not None else getattr(chat, "id", ""))
                         uname = str(getattr(chat, "username", "") or "").strip().lstrip("@").lower()
                         ch_title = (getattr(chat, "title", None) or getattr(chat, "username", None) or "").strip()
@@ -5577,8 +5581,9 @@ class AboodControlBot(
                         u_txt_j1 = txt.upper()
                         is_j1m_ch = bool(
                             (j1m_target_id and (clean_cid == j1m_target_id or cid.lstrip("-") == j1m_target_id or str(getattr(chat, "id", "")).lstrip("-") == j1m_target_id))
-                            or ("JOCKER TRADING" in u_title and ("BOT" in u_title or "VIP" in u_title))
-                            or ("JOCKER TRADING" in u_txt_j1 and ("MINUTES" in u_txt_j1 or "MINUTE" in u_txt_j1) and ("CALL" in u_txt_j1 or "PUT" in u_txt_j1))
+                            or ("JOCKER" in u_title and ("BOT" in u_title or "VIP" in u_title or "TRADING" in u_title))
+                            or ("JOCKER" in u_txt_j1 and ("MINUTES" in u_txt_j1 or "MINUTE" in u_txt_j1) and ("CALL" in u_txt_j1 or "PUT" in u_txt_j1))
+                            or (self.svc_enabled.get("JOCKER1M_1M", False) and ("OTC" in u_txt_j1) and ("MINUTE" in u_txt_j1 or "MINUTES" in u_txt_j1) and ("CALL" in u_txt_j1 or "PUT" in u_txt_j1))
                         )
                         if is_j1m_ch:
                             await self.handle_jocker1m_channel_event(event, txt, clean_cid, ch_title)
