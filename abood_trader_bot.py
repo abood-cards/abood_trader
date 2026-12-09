@@ -7526,13 +7526,13 @@ class AboodControlBot:
                         if is_j1m_ch:
                             u_raw_j1 = txt.upper()
                             if "PROFIT" in u_raw_j1 or re.search(r"\bLOSS\b", u_raw_j1) or "DAILY RES" in u_raw_j1:
-                                continue
+                                return
                             if ch_title and self.svc_channel_names.get("JOCKER1M_1M") != ch_title:
                                 self.svc_channel_names["JOCKER1M_1M"] = ch_title
                                 self._save_bot_state()
                             j1_msg_key = f"j1m_{clean_cid}_{event.id}"
                             if j1_msg_key in self.jocker1m_recent_ids:
-                                continue
+                                return
                             j1_parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
                             if j1_parsed:
                                 self.jocker1m_recent_ids.add(j1_msg_key)
