@@ -470,7 +470,7 @@ def parse_jocker1m_signal(text: str, now_utc3: datetime) -> dict | None:
     u = text.upper()
     if "CALL" not in u and "PUT" not in u:
         return None
-    if "PROFIT" in u or "\bLOSS\b" in u:
+    if "PROFIT" in u or re.search(r"\bLOSS\b", u):
         return None
 
     direction = "call" if "CALL" in u else "put"
@@ -3553,7 +3553,7 @@ class AboodControlBot:
 
     async def send_channel(self, text: str, reply_to_message_id: int = None) -> int | None:
         if not CHANNEL_ID or "ضع_" in str(CHANNEL_ID):
-            log("WARN", "لم يتم ضبط CHANNEL_ID بعد — تعذّر الإرسال للقناة.")
+            log("CHANNEL_WARN", f"CHANNEL_ID غير مضبوط حالياً ({CHANNEL_ID}) — تعذّر الإرسال للقناة.")
             return None
         payload = {
             "chat_id": CHANNEL_ID,
@@ -7508,17 +7508,13 @@ class AboodControlBot:
                             or ("JOCKER TRADING" in u_txt_j1 and ("MINUTES" in u_txt_j1 or "MINUTE" in u_txt_j1) and ("CALL" in u_txt_j1 or "PUT" in u_txt_j1))
                         )
                         if is_j1m_ch:
-                            if getattr(event, "message_edited", False) or getattr(event, "edit_date", None):
-                                return
                             u_raw_j1 = txt.upper()
-                            if "PROFIT" in u_raw_j1 or "LOSS" in u_raw_j1 or "DAILY RES" in u_raw_j1:
+                            if "PROFIT" in u_raw_j1 or re.search(r"\bLOSS\b", u_raw_j1) or "DAILY RES" in u_raw_j1:
                                 return
                             ev_dt = getattr(event.message, "date", None)
                             ev_ts = ev_dt.timestamp() if ev_dt else time.time()
                             now_ts_j1 = time.time()
-                            if ev_ts < (self.jocker1m_session_start_ts + 1.0):
-                                return
-                            if (now_ts_j1 - ev_ts) > 25.0:
+                            if ev_ts < (self.jocker1m_session_start_ts - 15.0):
                                 return
                             if ch_title and self.svc_channel_names.get("JOCKER1M_1M") != ch_title:
                                 self.svc_channel_names["JOCKER1M_1M"] = ch_title
@@ -7530,9 +7526,8 @@ class AboodControlBot:
                                     self.jocker1m_recent_ids.clear()
                                 j1_parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
                                 if j1_parsed:
-                                    diff_entry = j1_parsed["entry_epoch_utc"] - now_ts_j1
-                                    if diff_entry < -15.0 or diff_entry > 900.0:
-                                        return
+                                    if j1_parsed["entry_epoch_utc"] < (now_ts_j1 - 30.0):
+                                        j1_parsed["entry_epoch_utc"] = now_ts_j1
                                     clean_j1_pair = f"{j1_parsed['base_code']}-OTC" if j1_parsed.get("is_otc") else j1_parsed["base_code"]
                                     d_line1 = "┃ 🔴 <b>PUT DOWN 📉</b>" if j1_parsed["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
                                     j1_card_now = (
