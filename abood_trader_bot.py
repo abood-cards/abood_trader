@@ -1979,6 +1979,8 @@ class AboodControlBot:
             orig = self.future_base_amount
         elif src == "JOCKER15M":
             orig = self.jocker_base_amount
+        elif src == "JOCKER1M_1M":
+            orig = self.jocker1m_base_amount
         elif src == "EXPLOITS":
             orig = self.exploit_base_amount
         else:
@@ -1990,7 +1992,7 @@ class AboodControlBot:
     def get_trade_ladder(self, custom_base: float | None = None, source: str | None = None) -> list[float]:
         src = source or self.bot_engine_mode
         active_base = custom_base if custom_base is not None else self.get_current_entry_base(source=src)
-        if src in ("SIGNALS", "PULSE", "FUTURE", "JOCKER15M", "EXPLOITS"):
+        if src in ("SIGNALS", "PULSE", "FUTURE", "JOCKER15M", "JOCKER1M_1M", "EXPLOITS"):
             if src == "SIGNALS":
                 steps_cfg, mult_cfg = self.sig_mtg_steps, self.sig_mtg_multiplier
             elif src == "PULSE":
@@ -1999,6 +2001,8 @@ class AboodControlBot:
                 steps_cfg, mult_cfg = self.future_mtg_steps, self.future_mtg_multiplier
             elif src == "JOCKER15M":
                 steps_cfg, mult_cfg = self.jocker_mtg_steps, self.jocker_mtg_multiplier
+            elif src == "JOCKER1M_1M":
+                steps_cfg, mult_cfg = self.jocker1m_mtg_steps, self.jocker1m_mtg_multiplier
             else:
                 steps_cfg, mult_cfg = self.exploit_mtg_steps, self.exploit_mtg_multiplier
             total_attempts = 1 + max(0, steps_cfg)
@@ -7084,6 +7088,8 @@ class AboodControlBot:
             )
             return
 
+        if any(k in str(event_name).lower() for k in ("order", "error", "fail", "option")) and event_name not in ("successopenOrder", "updateStream", "updateAssets"):
+            log("WS_ORDER_EVT", f"حدث من السيرفر [{event_name}]: {str(data)[:220]}")
         if event_name in ("errorOrder", "failopenOrder", "openOrderError") and isinstance(data, dict):
             err_msg = str(data.get("message") or data.get("error") or data)
             err_sym = str(data.get("asset") or "")
@@ -7514,13 +7520,15 @@ class AboodControlBot:
                             if ch_title and self.svc_channel_names.get("JOCKER1M_1M") != ch_title:
                                 self.svc_channel_names["JOCKER1M_1M"] = ch_title
                                 self._save_bot_state()
-                            j1_key = f"j1m_{clean_cid}_{event.id}"
-                            if j1_key not in self.jocker1m_recent_ids:
+                            j1_parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
+                            if j1_parsed:
+                                j1_sig_fp = f"{j1_parsed['base_code']}_{j1_parsed['direction']}_{j1_parsed['entry_time_utc3_str']}"
+                                j1_key = f"j1m_{clean_cid}_{j1_sig_fp}"
+                                if j1_key in self.jocker1m_recent_ids:
+                                    return
                                 self.jocker1m_recent_ids.add(j1_key)
                                 if len(self.jocker1m_recent_ids) > 1000:
                                     self.jocker1m_recent_ids.clear()
-                                j1_parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
-                                if j1_parsed:
                                     now_ts_j1 = time.time()
                                     if j1_parsed["entry_epoch_utc"] < (now_ts_j1 - 2.0):
                                         # ضبط وقت الدخول على بداية الدقيقة الحالية أو القادمة مباشرة للتنفيذ الفعلي الدقيق
