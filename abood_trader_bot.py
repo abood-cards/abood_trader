@@ -1041,7 +1041,7 @@ class AboodControlBot:
                 self.jocker_win_target_total = int(st.get("jocker_win_target_total", 4))
                 self.jocker_win_remaining = int(st.get("jocker_win_remaining", self.jocker_win_target_total))
                 self.jocker_loss_penalty = int(st.get("jocker_loss_penalty", 3))
-                self.jocker1m_win_limit_enabled = bool(st.get("jocker1m_win_limit_enabled", False))
+                self.jocker1m_win_limit_enabled = False
                 self.jocker1m_win_target_total = int(st.get("jocker1m_win_target_total", 4))
                 self.jocker1m_win_remaining = int(st.get("jocker1m_win_remaining", self.jocker1m_win_target_total))
                 self.jocker1m_loss_penalty = int(st.get("jocker1m_loss_penalty", 3))
@@ -7511,21 +7511,17 @@ class AboodControlBot:
                             u_raw_j1 = txt.upper()
                             if "PROFIT" in u_raw_j1 or re.search(r"\bLOSS\b", u_raw_j1) or "DAILY RES" in u_raw_j1:
                                 return
-                            ev_dt = getattr(event.message, "date", None)
-                            ev_ts = ev_dt.timestamp() if ev_dt else time.time()
-                            now_ts_j1 = time.time()
-                            if ev_ts < (self.jocker1m_session_start_ts - 15.0):
-                                return
                             if ch_title and self.svc_channel_names.get("JOCKER1M_1M") != ch_title:
                                 self.svc_channel_names["JOCKER1M_1M"] = ch_title
                                 self._save_bot_state()
                             j1_key = f"j1m_{clean_cid}_{event.id}"
                             if j1_key not in self.jocker1m_recent_ids:
                                 self.jocker1m_recent_ids.add(j1_key)
-                                if len(self.jocker1m_recent_ids) > 500:
+                                if len(self.jocker1m_recent_ids) > 1000:
                                     self.jocker1m_recent_ids.clear()
                                 j1_parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
                                 if j1_parsed:
+                                    now_ts_j1 = time.time()
                                     if j1_parsed["entry_epoch_utc"] < (now_ts_j1 - 30.0):
                                         j1_parsed["entry_epoch_utc"] = now_ts_j1
                                     clean_j1_pair = f"{j1_parsed['base_code']}-OTC" if j1_parsed.get("is_otc") else j1_parsed["base_code"]
@@ -7545,7 +7541,7 @@ class AboodControlBot:
                                     self.jocker1m_pending_queue.append(j1_parsed)
                                     self.jocker1m_pending_queue.sort(key=lambda x: x["entry_epoch_utc"])
                                     self.refresh_mode_state()
-                                    log("JOCKER1M_NEW", f"🃏 استلام وإرسال وجدولة إشارة Jocker1M ({clean_j1_pair}) للدخول الساعة {j1_parsed['entry_time_utc3_str']}")
+                                    log("JOCKER1M_NEW", f"🃏 استلام وإرسال لقناة الشطرنج ({clean_j1_pair}) الساعة {j1_parsed['entry_time_utc3_str']}")
 
                         j_target_id = self._normalize_chat_id_key(self.jocker_chat_id)
                         if j_target_id and clean_cid == j_target_id:
