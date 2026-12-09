@@ -503,7 +503,7 @@ def parse_jocker1m_signal(text: str, now_utc3: datetime) -> dict | None:
     if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
         return None
 
-    pair_m = re.search(r'\b(#?[A-Z]{2,6}/?[A-Z]{2,6}(?:[\s\-_]*OTC(?:P)?)?)\b', u)
+    pair_m = re.search(r'(#?[A-Z]{2,6}/?[A-Z]{2,6}(?:[\s\-_]*OTC(?:P)?)?)', u)
     raw_pair = "EURUSD-OTC"
     if pair_m:
         cand = pair_m.group(1).upper().strip()
@@ -7486,7 +7486,8 @@ class AboodControlBot:
                         if not txt:
                             return
                         chat = await event.get_chat()
-                        cid = str(getattr(chat, "id", ""))
+                        raw_ev_cid = getattr(event, "chat_id", None)
+                        cid = str(raw_ev_cid if raw_ev_cid is not None else getattr(chat, "id", ""))
                         uname = str(getattr(chat, "username", "") or "").strip().lstrip("@").lower()
                         ch_title = (getattr(chat, "title", None) or getattr(chat, "username", None) or "").strip()
 
