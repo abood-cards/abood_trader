@@ -772,7 +772,7 @@ class AboodControlBot:
                         "FUTURE": False,
             "JOCKER15M": False,
             "JOCKER15M_1M": False,
-            "JOCKER1M_1M": False,
+            "JOCKER1M_1M": True,
             "EXPLOITS": False,
         }
         self.svc_payout_filter_enabled = {
@@ -2111,7 +2111,7 @@ class AboodControlBot:
         acc_sv = acc.get("cfg", {}).get("services", {})
 
         mk_svc_btn = lambda code: {
-            "text": f"{'🟢' if acc_sv.get(code, self.svc_enabled.get(code)) else '🔴'} {'▶ ' if self.selected_service_view == code else ''}{svc_titles[code]}",
+            "text": f"{'🟢' if self.svc_enabled.get(code, False) else '🔴'} {'▶ ' if self.selected_service_view == code else ''}{svc_titles[code]}",
             "callback_data": f"select_svc_view_{code}"
         }
 
@@ -3471,6 +3471,7 @@ class AboodControlBot:
             "CHESS": "♟ الشطرنج",
             "FUTURE": "🗓️ المستقبلية",
             "JOCKER15M": "🃏 Jocker15M",
+            "JOCKER1M_1M": "🃏 Jocker1M",
             "EXPLOITS": "🕳️ الثغرات",
         }
         acc = self._get_target_cfg_account()
@@ -3990,9 +3991,9 @@ class AboodControlBot:
                         elif data.startswith("toggle_svc_run_"):
                             sv = data.replace("toggle_svc_run_", "")
                             if sv in self.svc_enabled:
-                                acc = self._get_target_cfg_account()
-                                cur_on = bool(acc.get("cfg", {}).get("services", {}).get(sv, self.svc_enabled[sv]))
+                                cur_on = bool(self.svc_enabled.get(sv, False))
                                 new_on = not cur_on
+                                self.svc_enabled[sv] = new_on
                                 self._update_selected_account_svc(sv, enabled=new_on)
                                 if new_on:
                                     self.is_running = True
@@ -4000,6 +4001,7 @@ class AboodControlBot:
                                     self.selected_service_view = sv
                                     if self.limits_enabled and not self.active_trades:
                                         self.capture_start_balance_on_run()
+                                self._save_bot_state()
                         elif data.startswith("toggle_svc_payout_"):
                             sv = data.replace("toggle_svc_payout_", "")
                             if sv in self.svc_payout_filter_enabled:
