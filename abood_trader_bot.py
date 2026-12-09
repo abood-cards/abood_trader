@@ -248,7 +248,7 @@ class AboodControlBot(
         self.svc_channel_names = {
             "FUTURE": os.getenv("FUTURE_CHANNEL_NAME", "قناة المستقبلية").strip(),
             "JOCKER15M": os.getenv("JOCKER15M_CHANNEL_NAME", "joker Trading 15M").strip(),
-            "JOCKER1M_1M": os.getenv("JOCKER1M_1M_CHANNEL_NAME", "joker Trading BOT VIP").strip(),
+            "JOCKER1M_1M": os.getenv("JOCKER1M_1M_CHANNEL_NAME", "𝐣𝐨𝐤𝐞𝐫 𝐓𝐫𝐚𝐝𝐢𝐧𝐠 ʙᴏᴛ VIP 🔵").strip(),
             "EXPLOITS": os.getenv("EXPLOITS_CHANNEL_NAME", "Joker Trading VIP").strip(),
         }
 
@@ -5576,14 +5576,15 @@ class AboodControlBot(
                                 self._save_bot_state()
                             await self.process_exploit_channel_message(txt)
 
-                        j1m_target_id = self._normalize_chat_id_key(self.jocker1m_chat_id)
-                        u_title = ch_title.upper()
-                        u_txt_j1 = txt.upper()
+                        j1m_raw_id = str(self.jocker1m_chat_id or "2645182427").strip()
+                        j1m_target_id = self._normalize_chat_id_key(j1m_raw_id)
+                        raw_chat_id = str(getattr(chat, "id", "") or "")
                         is_j1m_ch = bool(
-                            (j1m_target_id and (clean_cid == j1m_target_id or cid.lstrip("-") == j1m_target_id or str(getattr(chat, "id", "")).lstrip("-") == j1m_target_id))
-                            or ("JOCKER" in u_title and ("BOT" in u_title or "VIP" in u_title or "TRADING" in u_title))
-                            or ("JOCKER" in u_txt_j1 and ("MINUTES" in u_txt_j1 or "MINUTE" in u_txt_j1) and ("CALL" in u_txt_j1 or "PUT" in u_txt_j1))
-                            or (self.svc_enabled.get("JOCKER1M_1M", False) and ("OTC" in u_txt_j1) and ("MINUTE" in u_txt_j1 or "MINUTES" in u_txt_j1) and ("CALL" in u_txt_j1 or "PUT" in u_txt_j1))
+                            j1m_target_id and (
+                                clean_cid == j1m_target_id
+                                or cid.lstrip("-") == j1m_target_id
+                                or raw_chat_id.lstrip("-") == j1m_target_id
+                            )
                         )
                         if is_j1m_ch:
                             await self.handle_jocker1m_channel_event(event, txt, clean_cid, ch_title)

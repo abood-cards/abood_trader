@@ -7,7 +7,7 @@ from config_and_utils import TZ_UTC3, log, parse_jocker1m_signal, classify_jocke
 
 
 class Jocker1MMixin:
-    """خدمة Jocker1M المستقلة: مدة 1M ثابتة، سوق OTC فقط، تجاهل حرف p الأخير، ودخول دون تأخير."""
+    """خدمة Jocker1M المستقلة: قناة 2645182427 فقط، مدة 1M ثابتة، سوق OTC فقط، تجاهل حرف p الأخير، ودخول دون تأخير."""
 
     async def handle_jocker1m_channel_event(self, event, txt: str, clean_cid: str, ch_title: str):
         u_raw = txt.upper()
@@ -24,7 +24,7 @@ class Jocker1MMixin:
 
         parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
         if not parsed:
-            log("JOCKER1M_PARSE_SKIP", f"⚠️ تعذر تحليل الرسالة كإشارة Jocker1M: {txt[:100]}")
+            log("JOCKER1M_PARSE_SKIP", f"⚠️ رسالة غير مطابقة لصيغة إشارة Jocker1M: {txt[:100]}")
             return
 
         self.jocker1m_recent_ids.add(msg_key)
@@ -159,7 +159,7 @@ class Jocker1MMixin:
             return chr(10).join([
                 "📊 <b>تحليل قناة Jocker1M (1 دقيقة)</b>",
                 "━━━━━━━━━━━━━━━━━━━━",
-                f"📢 <b>القناة:</b> <b>{html.escape(self.svc_channel_names.get('JOCKER1M_1M', 'joker Trading BOT VIP'))}</b> (<code>{self.jocker1m_chat_id}</code>)",
+                f"📢 <b>القناة:</b> <b>{html.escape(self.svc_channel_names.get('JOCKER1M_1M', '𝐣𝐨𝐤𝐞𝐫 𝐓𝐫𝐚𝐝𝐢𝐧𝐠 ʙᴏᴛ VIP 🔵'))}</b> (<code>{self.jocker1m_chat_id}</code>)",
                 f"📅 <b>الفترة:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code> ⬅️ <code>{end_dt.strftime('%d/%m/%Y')}</code>",
                 f"ℹ️ لم يتم العثور على نتائج صفقات ضمن هذه الفترة (تم فحص {scanned_msgs} رسالة)."
             ])
@@ -182,7 +182,7 @@ class Jocker1MMixin:
         return chr(10).join([
             "🃏 <b>إحصائيات Jocker1M الدقيقة (1 دقيقة)</b>",
             "━━━━━━━━━━━━━━━━━━━━",
-            f"📢 <b>القناة:</b> <b>{html.escape(self.svc_channel_names.get('JOCKER1M_1M', 'joker Trading BOT VIP'))}</b> (<code>{self.jocker1m_chat_id}</code>)",
+            f"📢 <b>القناة:</b> <b>{html.escape(self.svc_channel_names.get('JOCKER1M_1M', '𝐣𝐨𝐤𝐞𝐫 𝐓𝐫𝐚𝐝𝐢𝐧𝐠 ʙᴏᴛ VIP 🔵'))}</b> (<code>{self.jocker1m_chat_id}</code>)",
             f"📅 <b>الفترة:</b> <code>{start_dt.strftime('%d/%m/%Y')}</code> ⬅️ <code>{end_dt.strftime('%d/%m/%Y')}</code>",
             "━━━━━━━━━━━━━━━━━━━━",
             "🗓️ <b>في كل يوم:</b>",
