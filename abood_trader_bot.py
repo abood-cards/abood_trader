@@ -857,6 +857,26 @@ class AboodControlBot:
         self.last_channel_msg = {"THUGURAT": 0.0, "JOCKER15M": 0.0, "JOCKER1M": 0.0}
         # فرق ساعة خادم تليجرام عن ساعة الجهاز (يُصحَّح تلقائيًا حتى لا تُرفض الإشارات كمتأخرة)
         self.tg_clock_skew = 0.0
+
+        # ==========================================
+        # مسار تنفيذ مستقل لخدمة جوكر 1 دقيقة (مؤقت لكل إشارة)
+        # ==========================================
+        self.jocker1m_max_concurrent = 5          # عمليات دخول متزامنة (1..10)
+        self.j1m_tasks = {}                       # id(item) -> asyncio.Task
+        self.j1m_seen_keys = set()                # منع التكرار بمعرّف رسالة القناة فقط
+        self.j1m_seen_order = deque(maxlen=1000)
+        self.j1m_inflight = 0                     # عمليات دخول جارية الآن
+        self.j1m_seq = 0
+        self.j1m_max_delay = 0.0                  # أقصى تأخير تنفيذ ملاحظ
+        self.j1m_exec_window = 12.0               # نافذة مسموحة بعد وقت الدخول
+
+        # إحصائيات الشفافية لكل خدمة قنوات (تُصفَّر يوميًا)
+        self._stats_today = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
+        self.svc_stats = {
+            _c: {"received": 0, "executed": 0, "failed": 0, "last_msg_ts": 0.0,
+                 "last_msg_txt": "", "rejects": deque(maxlen=3)}
+            for _c in ("JOCKER1M", "JOCKER15M", "THUGURAT")
+        }
         self._skew_diag_at = 0.0
         self._last_off_notice = {}
 
@@ -1098,6 +1118,7 @@ class AboodControlBot:
             if isinstance(st.get("thugurat_sell_sticker"), dict):
                 self.thugurat_sell_sticker = dict(st["thugurat_sell_sticker"])
             self.entry_retry_enabled = bool(st.get("entry_retry_enabled", True))
+            self.jocker1m_max_concurrent = max(1, min(10, int(st.get("jocker1m_max_concurrent", 5))))
             if isinstance(st.get("service_not_executed"), dict):
                 for _k, _v in st["service_not_executed"].items():
                     if _k in self.service_not_executed:
@@ -1185,6 +1206,7 @@ class AboodControlBot:
                     "thugurat_buy_sticker": self.thugurat_buy_sticker,
                     "thugurat_sell_sticker": self.thugurat_sell_sticker,
                     "entry_retry_enabled": self.entry_retry_enabled,
+                    "jocker1m_max_concurrent": self.jocker1m_max_concurrent,
                     "service_not_executed": self.service_not_executed,
                 }, f, ensure_ascii=False, indent=2)
         except Exception as e:
@@ -1949,6 +1971,42 @@ class AboodControlBot:
         except Exception:
             pass
 
+    def _svc_stat(self, code: str, field: str, note: str = "", value: int = 1):
+        """يزيد عدّاد خدمة ويحفظ آخر أسباب الرفض (3 كحد أقصى) للشفافية في تحديث الحالة."""
+        try:
+            today = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
+            if today != self._stats_today:
+                self._stats_today = today
+                for _c, _d in self.svc_stats.items():
+                    _d["received"] = 0
+                    _d["executed"] = 0
+                    _d["failed"] = 0
+                    _d["rejects"].clear()
+            st = self.svc_stats.get(code)
+            if st is None:
+                return
+            if field in ("received", "executed", "failed"):
+                st[field] = int(st.get(field, 0)) + value
+            if note:
+                st["rejects"].append(f"{datetime.now(tz=TZ_UTC3).strftime('%H:%M')} {note}")
+        except Exception:
+            pass
+
+    def _svc_stat_line(self, code: str) -> str:
+        st = self.svc_stats.get(code) or {}
+        last_ts = float(st.get("last_msg_ts") or 0)
+        last_txt = "—" if not last_ts else datetime.fromtimestamp(last_ts, tz=TZ_UTC3).strftime("%H:%M:%S")
+        line = (
+            f"{SERVICE_TITLES.get(code, code)}: آخر رسالة <code>{last_txt}</code> | "
+            f"مستلمة <code>{st.get('received', 0)}</code> | "
+            f"منفذة <code>{st.get('executed', 0)}</code> | "
+            f"غير منفذة <code>{st.get('failed', 0)}</code>"
+        )
+        rej = list(st.get("rejects") or [])
+        if rej:
+            line += "\n   ↳ آخر رفض: " + " • ".join(html.escape(x) for x in rej[-3:])
+        return line
+
     async def _notify_service_off(self, code: str, text: str):
         """تنبيه (مرة كل 10 دقائق) عند وصول إشارة لخدمة متوقفة — بدل الرفض الصامت."""
         now_ep = time.time()
@@ -2010,6 +2068,13 @@ class AboodControlBot:
             self.jocker_pending_queue.clear()
             self.jocker1m_pending_queue.clear()
             self.thugurat_pending_queue.clear()
+            for _t in list(self.j1m_tasks.values()):
+                try:
+                    _t.cancel()
+                except Exception:
+                    pass
+            self.j1m_tasks.clear()
+            self.j1m_inflight = 0
         self.active_trades.clear()
         self.global_step_index = 0
         self.pending_martingale_steps.clear()
@@ -2201,6 +2266,10 @@ class AboodControlBot:
                     {"text": f"🎯 حد الرابحة: {'🟢' if self.jocker1m_win_limit_enabled else '🔴'} (متبقي {self.jocker1m_win_remaining})", "callback_data": "toggle_jocker1m_win_limit"},
                     {"text": f"🔢 هدف الرابحة ({self.jocker1m_win_target_total})", "callback_data": "set_jocker1m_win_target"}
                 ],
+                [
+                    {"text": f"⚡ الدخول المتزامن ({self.jocker1m_max_concurrent})", "callback_data": "set_j1m_concurrent"},
+                    {"text": f"📈 منفذة/مستلمة: {self.svc_stats['JOCKER1M']['executed']}/{self.svc_stats['JOCKER1M']['received']}", "callback_data": "svc_panel_JOCKER1M"}
+                ],
             ]
         else:  # THUGURAT
             tmult_lbl = f"×{self.thugurat_mtg_multiplier:g}" + (" (ثابت)" if self.thugurat_mtg_multiplier == 1 else "")
@@ -2293,6 +2362,9 @@ class AboodControlBot:
         wins = sum(1 for r in recs if r["result"] == "WIN")
         rate = (wins / total * 100.0) if total else 0.0
 
+        svc_transparency = ""
+        if code in self.svc_stats:
+            svc_transparency = self._svc_stat_line(code) + "\n"
         not_exec_line = ""
         if code in ("FUTURE", "JOCKER15M", "JOCKER1M", "THUGURAT"):
             not_exec_line = f"⚠️ <b>لم تُنفَّذ (سوق مغلق/خطأ):</b> <code>{self.service_not_executed.get(code, 0)}</code> |          🔁 <b>إعادة المحاولة:</b> {'🟢' if self.entry_retry_enabled else '🔴'}\n"
@@ -2304,6 +2376,7 @@ class AboodControlBot:
             f"👤 <b>الحساب:</b> <b>{html.escape(acc['name'])}</b> ({acc_mode_str})\n"
             f"📊 <b>إحصائيات اليوم:</b> <code>{wins}/{total}</code> ({rate:.1f}%) | 💵 <code>${format_money(turn)}</code>\n"
             f"{not_exec_line}"
+            f"{svc_transparency}"
             f"━━━━━━━━━━━━━━━━━━━━\n"
         )
 
@@ -2389,6 +2462,9 @@ class AboodControlBot:
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"📊 <b>ملخص اليوم:</b>\n"
             f"{svc_lines}\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🩺 <b>خدمات القنوات:</b>\n"
+            + "\n".join(self._svc_stat_line(c) for c in ("JOCKER1M", "JOCKER15M", "THUGURAT")) + "\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🎯 <b>الحدود:</b> {limits_status} | 🛡️ <b>التعزيز:</b> {boost_status}\n"
             f"<i>اضغط على اسم أي خدمة لفتح لوحة إعداداتها وحدها.</i>"
@@ -3608,6 +3684,7 @@ class AboodControlBot:
             "sticker_sig": sig,
             "signal_uid": None,
         }
+        self._svc_stat("THUGURAT", "received")
         self.thugurat_pending_queue.append(item)
         self.thugurat_last_exec = {
             "pair": pair,
@@ -3688,7 +3765,7 @@ class AboodControlBot:
     # ==========================================
     # جوكر 1 دقيقة (JOCKER1M)
     # ==========================================
-    async def handle_jocker1m_message(self, text: str, source: str = "live"):
+    async def handle_jocker1m_message(self, text: str, source: str = "live", msg_key: str | None = None):
         if not self.svc_enabled.get("JOCKER1M", False):
             self.diag("J1_SKIP", "الخدمة متوقفة (🔴) — لم تُعالج")
             return
@@ -3701,9 +3778,12 @@ class AboodControlBot:
             "J1_SIG",
             f"{parsed['raw_pair']} {parsed['direction'].upper()} | دخول {parsed['entry_time_utc3_str']} | متبقي {int(left)}ث"
         )
-        if left < -5.0:
+        if left < -float(self.j1m_exec_window):
+            self._svc_stat("JOCKER1M", "received", note=f"متأخرة {int(-left)}ث")
             self.diag("J1_LATE", f"انتهى وقت الإشارة (تأخر {int(-left)}ث) — تُهمَل")
             return
+        if msg_key:
+            parsed["msg_key"] = msg_key
         self.enqueue_service_signal("JOCKER1M", parsed, source=source)
 
     # ==========================================
@@ -4158,6 +4238,14 @@ class AboodControlBot:
                         elif data == "toggle_jocker1m_win_limit":
                             self.toggle_service_win_limit("JOCKER1M")
                             await self.edit_panel_message(msg_id, "JOCKER1M")
+                            continue
+                        elif data == "set_j1m_concurrent":
+                            self.awaiting_input = "J1M_CONCURRENT"
+                            await self.send_admin(
+                                f"⚡ أرسل <b>عدد عمليات الدخول المتزامنة</b> لجوكر 1 دقيقة من 1 إلى 10 "
+                                f"(الحالي: <code>{self.jocker1m_max_concurrent}</code>):\n"
+                                "<i>الحد لا يُسقط أي إشارة — إن امتلأ تنتظر الإشارة أجزاءً من الثانية وتدخل في نافذتها.</i>"
+                            )
                             continue
                         elif data == "set_jocker1m_win_target":
                             self.awaiting_input = "WIN_TARGET_JOCKER1M"
@@ -5115,6 +5203,19 @@ class AboodControlBot:
                                 await self.send_admin(f"✅ تم تحديث قناة المستقبلية إلى <code>{self.future_channel_id}</code>.", self.build_service_panel_keyboard("FUTURE"))
                             continue
 
+                        elif self.awaiting_input == "J1M_CONCURRENT":
+                            try:
+                                cv = int(float(text))
+                                if 1 <= cv <= 10:
+                                    self.jocker1m_max_concurrent = cv
+                                    self._save_bot_state()
+                                    self.awaiting_input = None
+                                    await self.send_admin(f"✅ عدد الدخول المتزامن لجوكر 1 دقيقة: <b>{cv}</b>.", self.build_service_panel_keyboard("JOCKER1M"))
+                                else:
+                                    await self.send_admin("⚠️ أدخل رقمًا بين 1 و 10:")
+                            except ValueError:
+                                await self.send_admin("⚠️ أرسل رقمًا صحيحًا (مثال: <code>5</code>):")
+
                         elif self.awaiting_input in ("WIN_TARGET_JOCKER15M", "WIN_TARGET_JOCKER1M", "WIN_TARGET_THUGURAT"):
                             code = self.awaiting_input.replace("WIN_TARGET_", "")
                             try:
@@ -5513,26 +5614,197 @@ class AboodControlBot:
     def enqueue_service_signal(self, code: str, item: dict, source: str = "live") -> bool:
         """ينشر بطاقة الإشارة فور وصولها ويجدولها للتنفيذ في وقتها (بدون تكرار)."""
         queue = self.jocker_pending_queue if code == "JOCKER15M" else self.jocker1m_pending_queue
-        for q in queue:
-            if (q.get("base_code") == item["base_code"] and q.get("is_otc") == item["is_otc"]
-                    and q.get("direction") == item["direction"]
-                    and abs(float(q.get("entry_epoch_utc", 0)) - float(item["entry_epoch_utc"])) < 2.0):
-                self.diag("DUP", f"{code} {item['raw_pair']} {item['entry_time_utc3_str']} — مكررة (نفس الاتجاه والوقت)")
-                return False
+
+        if code == "JOCKER1M":
+            # منع التكرار بمعرّف رسالة القناة فقط (chat_id + message_id)
+            key = item.get("msg_key")
+            if key:
+                if key in self.j1m_seen_keys:
+                    self._svc_stat(code, "received", note="مكررة (نفس الرسالة)")
+                    self.diag("DUP", f"JOCKER1M {item.get('raw_pair')} {item.get('entry_time_utc3_str')} — نفس رسالة القناة")
+                    return False
+                self.j1m_seen_keys.add(key)
+                self.j1m_seen_order.append(key)
+                while len(self.j1m_seen_keys) > 1200 and self.j1m_seen_order:
+                    old = self.j1m_seen_order.popleft()
+                    self.j1m_seen_keys.discard(old)
+        else:
+            for q in queue:
+                if (q.get("base_code") == item["base_code"] and q.get("is_otc") == item["is_otc"]
+                        and q.get("direction") == item["direction"]
+                        and abs(float(q.get("entry_epoch_utc", 0)) - float(item["entry_epoch_utc"])) < 2.0):
+                    self.diag("DUP", f"{code} {item['raw_pair']} {item['entry_time_utc3_str']} — مكررة (نفس الاتجاه والوقت)")
+                    return False
+
         # تصحيح فرق الساعة: نحوّل وقت الدخول إلى ساعة الجهاز حتى لا يُرفض كمتأخر
         if self.tg_clock_skew:
             item["entry_epoch_utc"] = float(item["entry_epoch_utc"]) - float(self.tg_clock_skew)
+
+        if not item.get("asset"):
+            item["asset"] = self.resolve_signal_asset(item.get("base_code", ""), bool(item.get("is_otc")))
         uid = self.enqueue_new_signal(self.build_service_signal_card(code, item))
         item["signal_uid"] = uid
         item["received_from"] = source
         queue.append(item)
         queue.sort(key=lambda x: x["entry_epoch_utc"])
         self.refresh_mode_state()
+
+        self._svc_stat(code, "received", note="")
+        self.svc_stats[code]["last_msg_ts"] = time.time()
+        self.svc_stats[code]["last_msg_txt"] = f"{item.get('raw_pair', '')} {item.get('entry_time_utc3_str', '')}"
+
+        if code == "JOCKER1M":
+            # مؤقت مستقل لكل إشارة (لا حلقة مشتركة)
+            task = asyncio.create_task(self._j1m_schedule_signal(item))
+            self.j1m_tasks[id(item)] = task
+            task.add_done_callback(lambda _t, k=id(item): self.j1m_tasks.pop(k, None))
+
         self.diag(
             "QUEUED",
             f"{code} {item['raw_pair']} {item['direction'].upper()} | {item['entry_time_utc3_str']} | نُشرت وجُدولت ({source})"
         )
         return True
+
+    # ==========================================
+    # مسار تنفيذ جوكر 1 دقيقة: مؤقت مستقل لكل إشارة
+    # ==========================================
+    async def _j1m_pre_entry(self, item: dict) -> tuple[bool, str]:
+        """قبل الدخول: تأكد من الاتصال والاشتراك ووجود سعر لحظي (يعيد المحاولة فورًا)."""
+        asset = item["asset"]
+        deadline = float(item["entry_epoch_utc"]) + 3.0
+        reason = "لا يوجد سعر لحظي للزوج"
+        while time.time() <= deadline:
+            if not self.ws or not self.authenticated:
+                reason = "اتصال السوق غير جاهز"
+                await asyncio.sleep(0.15)
+                continue
+            await self.ensure_subscribed(asset)
+            if self.latest_prices.get(asset) is not None:
+                return True, ""
+            try:
+                await self.ws.send(f'42["changeSymbol",{{"asset":"{asset}","period":60}}]')
+            except Exception:
+                reason = "تعذر طلب السعر من السوق"
+            await asyncio.sleep(0.2)
+        return (self.latest_prices.get(asset) is not None), reason
+
+    async def _j1m_acquire_slot(self, entry_epoch: float) -> tuple[bool, str]:
+        """حد عمليات الدخول المتزامنة: إن امتلأ ننتظر جزءًا من الثانية ولا نُسقط الإشارة."""
+        limit = max(1, min(10, int(self.jocker1m_max_concurrent or 5)))
+        deadline = float(entry_epoch) + float(self.j1m_exec_window)
+        while True:
+            if self.j1m_inflight < limit:
+                self.j1m_inflight += 1
+                return True, ""
+            if time.time() > deadline:
+                return False, "انتهت نافذة الدخول بسبب حد التزامن"
+            await asyncio.sleep(0.02)
+
+    async def _j1m_schedule_signal(self, item: dict):
+        """مؤقت مستقل: ينتظر وقت الدخول، يجري الفحوصات، ثم ينفّذ ويبلّغ بالنتيجة."""
+        asset = item.get("asset") or item.get("base_code")
+        try:
+            entry = float(item["entry_epoch_utc"])
+            # فحص مبكر قبل الدخول بـ 2.5 ثانية
+            wake = entry - 2.5 - float(self.jocker1m_entry_delay)
+            wait = wake - time.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+
+            if not self.is_running or not self.svc_enabled.get("JOCKER1M", False):
+                await self._j1m_report_not_executed(item, "الخدمة متوقفة")
+                return
+
+            ok, reason = await self._j1m_pre_entry(item)
+            if not ok:
+                await self._j1m_report_not_executed(item, reason)
+                return
+
+            # انتظار لحظة الدخول + تأخير الإعداد
+            wait2 = (entry + float(self.jocker1m_entry_delay)) - time.time()
+            if wait2 > 0:
+                await asyncio.sleep(wait2)
+
+            got, reason2 = await self._j1m_acquire_slot(entry)
+            if not got:
+                await self._j1m_report_not_executed(item, reason2)
+                return
+            try:
+                trade = await self._j1m_enter(item)
+            finally:
+                self.j1m_inflight = max(0, self.j1m_inflight - 1)
+
+            if trade is None:
+                await self._j1m_report_not_executed(item, self._last_skip_reason or "تعذر إرسال أمر الدخول")
+                return
+
+            delay = max(0.0, time.time() - (entry + float(self.jocker1m_entry_delay)))
+            self.j1m_max_delay = max(float(self.j1m_max_delay), delay)
+            self._svc_stat("JOCKER1M", "executed")
+            self.diag("J1_EXEC", f"{item['raw_pair']} {item['direction'].upper()} | تأخر {delay:.2f}ث | إجمالي اليوم {self.svc_stats['JOCKER1M']['executed']}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self._svc_stat("JOCKER1M", "failed", note=f"خطأ: {str(e)[:30]}")
+            self.diag("J1_ERR", f"{asset}: {str(e)[:60]}")
+            await self._j1m_report_not_executed(item, "خطأ داخلي أثناء التنفيذ")
+        finally:
+            self.j1m_tasks.pop(id(item), None)
+            for _q in list(self.jocker1m_pending_queue):
+                if _q is item:
+                    self.jocker1m_pending_queue.remove(_q)
+                    break
+            self.refresh_mode_state()
+
+    async def _j1m_enter(self, item: dict):
+        """يفتح الصفقة ويعيد كائنها (أو None مع تسجيل سبب التخطي)."""
+        self._last_skip_reason = ""
+        asset = item["asset"]
+        if self.ws is None or not self.authenticated:
+            self._last_skip_reason = "اتصال السوق غير جاهز"
+            return None
+        if not self.is_running:
+            self._last_skip_reason = "البوت متوقف"
+            return None
+        if self.check_and_enforce_limits():
+            self._last_skip_reason = "تم الوصول إلى حد الربح/الخسارة"
+            return None
+        gate = self.pair_gate_reason(asset, "JOCKER1M")
+        if gate:
+            self._last_skip_reason = gate
+            return None
+        exact_candle_start = (int(float(item["entry_epoch_utc"]) // 60) * 60) + int(round(self.server_hour_shift))
+        trade = await self.open_trade(
+            asset,
+            item["direction"],
+            g_idx=0,
+            p_idx=0,
+            trade_minute=exact_candle_start,
+            signal_uid=item.get("signal_uid"),
+            cycle_base=self.get_current_entry_base(source="JOCKER1M"),
+            trade_source="JOCKER1M",
+            duration_sec=int(item.get("duration_sec") or 60)
+        )
+        if trade is None and not self._last_skip_reason:
+            self._last_skip_reason = "تعذر إرسال أمر الدخول"
+        return trade
+
+    async def _j1m_report_not_executed(self, item: dict, reason: str):
+        """نشر تحذير تحت البطاقة + عدّاد غير المنفذة (لا خسارة)."""
+        self.service_not_executed["JOCKER1M"] = int(self.service_not_executed.get("JOCKER1M", 0)) + 1
+        self._svc_stat("JOCKER1M", "failed", note=reason)
+        self._save_bot_state()
+        sym = self.format_signal_symbol(item.get("asset") or item.get("base_code"))
+        entry_str = item.get("entry_time_utc3_str", "—")
+        text = (
+            f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
+            f"┃ 🃏 <b>جوكر 1 دقيقة</b>\n"
+            f"┃ 🏛 <code>{sym}</code> | ⏰ <code>{entry_str}</code> [UTC+3]\n"
+            f"┃ ⚠️ <b>لم يتم التنفيذ — {reason}</b>\n"
+            f"╰━━━━━━━━━━━━━━━╯"
+        )
+        self.enqueue_signal_reply(item.get("signal_uid"), text)
+        self.diag("J1_NOT_EXEC", f"{sym} {entry_str} — {reason}")
 
     def _trade_entry_str(self, trade: dict) -> str:
         try:
@@ -5969,6 +6241,7 @@ class AboodControlBot:
             f"⚡ تنفيذ [{src_tag}|{mode_tag}]{tag_note} | {sig_sym} | {dir_text} | المبلغ: ${amount} | "
             f"سعر الفتح: {entry_price} | [محاولة {g_idx + 1}/{len(ladder)}]"
         )
+        return trade_obj
 
     def _trade_alive(self, trade: dict) -> bool:
         return any(t is trade for t in self.active_trades)
@@ -6141,9 +6414,6 @@ class AboodControlBot:
             if self.jocker_pending_queue:
                 earliest_joc = min(j["entry_epoch_utc"] + self.jocker_entry_delay for j in self.jocker_pending_queue)
                 deadlines.append(earliest_joc - now_utc)
-            if self.jocker1m_pending_queue:
-                earliest_j1m = min(j["entry_epoch_utc"] + self.jocker1m_entry_delay for j in self.jocker1m_pending_queue)
-                deadlines.append(earliest_j1m - now_utc)
             if self.thugurat_pending_queue:
                 earliest_thg = min(t["entry_epoch_utc"] for t in self.thugurat_pending_queue)
                 deadlines.append(earliest_thg - now_utc)
@@ -6463,7 +6733,7 @@ class AboodControlBot:
                         posted_uid = self.enqueue_new_signal(self.build_service_signal_card("JOCKER15M", j_item))
                     exact_candle_start = (int(j_item["entry_epoch_utc"] // 60) * 60) + int(round(self.server_hour_shift))
                     log("JOCKER_EXEC", f"🃏 تنفيذ إشارة Jocker15M على {self.format_signal_symbol(asset)} الساعة {j_item['entry_time_utc3_str']}")
-                    await self.open_trade(
+                    _t15 = await self.open_trade(
                         asset,
                         j_item["direction"],
                         g_idx=0,
@@ -6474,45 +6744,8 @@ class AboodControlBot:
                         trade_source="JOCKER15M",
                         duration_sec=int(j_item.get("duration_sec") or 900)
                     )
-                self.refresh_mode_state()
-
-            # ========================================================
-            # 2.95) تنفيذ إشارات جوكر 1 دقيقة (JOCKER1M — مدة 60 ثانية)
-            # ========================================================
-            if self.jocker1m_pending_queue and self.is_running and self.svc_enabled.get("JOCKER1M", False):
-                due_j1m = [j for j in self.jocker1m_pending_queue if now_utc >= (j["entry_epoch_utc"] + self.jocker1m_entry_delay)]
-                for j_item in due_j1m:
-                    if j_item in self.jocker1m_pending_queue:
-                        self.jocker1m_pending_queue.remove(j_item)
-                    if not self.is_running or self.check_and_enforce_limits():
-                        break
-                    if (now_utc - j_item["entry_epoch_utc"]) > 10.0:
-                        log("JOCKER1M_LATE", f"تجاهل إشارة جوكر 1 دقيقة متأخرة ({j_item['entry_time_utc3_str']}) — تأخر التنفيذ {int(now_utc - j_item['entry_epoch_utc'])}ث")
-                        continue
-
-                    asset = self.resolve_signal_asset(j_item["base_code"], j_item["is_otc"])
-                    await self.ensure_subscribed(asset)
-                    gate = self.pair_gate_reason(asset, "JOCKER1M")
-                    if gate:
-                        log("JOCKER1M_GATE", f"رفض إشارة جوكر 1 دقيقة على {asset}: {gate}")
-                        continue
-
-                    posted_uid = j_item.get("signal_uid")
-                    if posted_uid is None:
-                        posted_uid = self.enqueue_new_signal(self.build_service_signal_card("JOCKER1M", j_item))
-                    exact_candle_start = (int(j_item["entry_epoch_utc"] // 60) * 60) + int(round(self.server_hour_shift))
-                    log("JOCKER1M_EXEC", f"🃏 تنفيذ جوكر 1 دقيقة على {self.format_signal_symbol(asset)} الساعة {j_item['entry_time_utc3_str']}")
-                    await self.open_trade(
-                        asset,
-                        j_item["direction"],
-                        g_idx=0,
-                        p_idx=0,
-                        trade_minute=exact_candle_start,
-                        signal_uid=posted_uid,
-                        cycle_base=self.get_current_entry_base(source="JOCKER1M"),
-                        trade_source="JOCKER1M",
-                        duration_sec=int(j_item.get("duration_sec") or 60)
-                    )
+                    if _t15 is not None:
+                        self._svc_stat("JOCKER15M", "executed")
                 self.refresh_mode_state()
 
             # ========================================================
@@ -6550,7 +6783,7 @@ class AboodControlBot:
                     )
                     posted_uid = self.enqueue_new_signal(thg_card)
                     log("THUGURAT_EXEC", f"🕳️ تنفيذ صفقة الثغرات {sig_sym_clean} ({t_item['duration_label']}) فورًا")
-                    await self.open_trade(
+                    _tthg = await self.open_trade(
                         asset,
                         t_item["direction"],
                         g_idx=0,
@@ -6561,6 +6794,8 @@ class AboodControlBot:
                         trade_source="THUGURAT",
                         duration_sec=int(t_item["duration_sec"])
                     )
+                    if _tthg is not None:
+                        self._svc_stat("THUGURAT", "executed")
                 self.refresh_mode_state()
 
             # ========================================================
@@ -7205,6 +7440,7 @@ class AboodControlBot:
                         # ---------- خدمة الثغرات (نصوص + ملصقات) ----------
                         if self.same_channel(cid, self.thugurat_chat_id):
                             self.last_channel_msg["THUGURAT"] = time.time()
+                            self.svc_stats["THUGURAT"]["last_msg_ts"] = time.time()
                             self.diag("THG_RX", f"{clean_cid} | {(txt or '<ملصق>')[:40]!r}")
                             if not self.svc_enabled.get("THUGURAT", False):
                                 self.diag("THG_SKIP", "الخدمة متوقفة (🔴) — لم تُعالج")
@@ -7227,6 +7463,7 @@ class AboodControlBot:
                             if not txt:
                                 return
                             self.last_channel_msg["JOCKER15M"] = time.time()
+                            self.svc_stats["JOCKER15M"]["last_msg_ts"] = time.time()
                             self.diag("J15_RX", f"{clean_cid} | {txt[:40]!r}")
                             if not self.svc_enabled.get("JOCKER15M", False):
                                 self.diag("J15_SKIP", "الخدمة متوقفة (🔴) — لم تُعالج")
@@ -7249,8 +7486,10 @@ class AboodControlBot:
                             self.diag("J15_SIG", f"{j_parsed['raw_pair']} {j_parsed['direction'].upper()} | "
                                                  f"دخول {j_parsed['entry_time_utc3_str']} | متبقي {int(left)}ث")
                             if left < -5.0:
+                                self._svc_stat("JOCKER15M", "received", note=f"متأخرة {int(-left)}ث")
                                 self.diag("J15_LATE", f"انتهى وقت الإشارة (تأخر {int(-left)}ث) — تُهمَل")
                                 return
+                            j_parsed["msg_key"] = f"{clean_cid}:{msg.id}"
                             self.enqueue_service_signal("JOCKER15M", j_parsed, source="live")
                             return
 
@@ -7259,6 +7498,7 @@ class AboodControlBot:
                             if not txt:
                                 return
                             self.last_channel_msg["JOCKER1M"] = time.time()
+                            self.svc_stats["JOCKER1M"]["last_msg_ts"] = time.time()
                             self.diag("J1_RX", f"{clean_cid} | {txt[:40]!r}")
                             if not self.svc_enabled.get("JOCKER1M", False):
                                 self.diag("J1_SKIP", "الخدمة متوقفة (🔴) — لم تُعالج")
@@ -7270,7 +7510,7 @@ class AboodControlBot:
                             self.jocker1m_recent_ids.add(j1_key)
                             if len(self.jocker1m_recent_ids) > 800:
                                 self.jocker1m_recent_ids.clear()
-                            await self.handle_jocker1m_message(txt)
+                            await self.handle_jocker1m_message(txt, msg_key=f"{clean_cid}:{msg.id}")
                             return
                     except Exception as ev_err:
                         log("TELETHON_MSG_ERR", f"خطأ أثناء قراءة رسالة Telethon: {ev_err}")
