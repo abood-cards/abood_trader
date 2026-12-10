@@ -6,6 +6,7 @@ import os
 import re
 import statistics
 import sys
+from collections import deque
 import time
 from datetime import datetime, timezone, timedelta
 import aiohttp
@@ -849,6 +850,25 @@ class AboodControlBot:
         # مرجع عميل Telethon المتصل (يُستخدم في التقاط آخر رسالة عند التشغيل)
         self.telethon_client = None
 
+        # ==========================================
+        # تشخيص القنوات (سطر لكل رسالة/قرار) — يظهر في «تحديث الحالة»
+        # ==========================================
+        self.channel_diag = deque(maxlen=40)
+        self.last_channel_msg = {"THUGURAT": 0.0, "JOCKER15M": 0.0, "JOCKER1M": 0.0}
+        # فرق ساعة خادم تليجرام عن ساعة الجهاز (يُصحَّح تلقائيًا حتى لا تُرفض الإشارات كمتأخرة)
+        self.tg_clock_skew = 0.0
+        self._skew_diag_at = 0.0
+        self._last_off_notice = {}
+
+        # ==========================================
+        # إعادة المحاولة عند فشل الدخول (سوق مغلق / خطأ المنصة)
+        # ==========================================
+        self.entry_retry_enabled = True
+        self.entry_retry_window = 15.0      # ثواني نافذة إعادة المحاولة بعد وقت الدخول
+        self.entry_retry_interval = 1.2     # بين كل محاولة وأخرى
+        self.service_not_executed = {"FUTURE": 0, "JOCKER15M": 0, "JOCKER1M": 0, "THUGURAT": 0}
+        self._retrying_trades = set()
+
         # الإعدادات الأساسية المشتركة (الحسابات + الحدود الدقيقة + التعزيز الذكي)
         self.is_running = False
         self.base_amount = 10.0
@@ -1077,6 +1097,11 @@ class AboodControlBot:
                 self.thugurat_buy_sticker = dict(st["thugurat_buy_sticker"])
             if isinstance(st.get("thugurat_sell_sticker"), dict):
                 self.thugurat_sell_sticker = dict(st["thugurat_sell_sticker"])
+            self.entry_retry_enabled = bool(st.get("entry_retry_enabled", True))
+            if isinstance(st.get("service_not_executed"), dict):
+                for _k, _v in st["service_not_executed"].items():
+                    if _k in self.service_not_executed:
+                        self.service_not_executed[_k] = int(_v)
             # الجلسة لا تُستأنف بعد إعادة التشغيل (تبدأ نظيفة)
             self.thugurat_session_state = "IDLE"
             self.thugurat_current_pair = None
@@ -1159,6 +1184,8 @@ class AboodControlBot:
                     "thugurat_win_remaining": self.thugurat_win_remaining,
                     "thugurat_buy_sticker": self.thugurat_buy_sticker,
                     "thugurat_sell_sticker": self.thugurat_sell_sticker,
+                    "entry_retry_enabled": self.entry_retry_enabled,
+                    "service_not_executed": self.service_not_executed,
                 }, f, ensure_ascii=False, indent=2)
         except Exception as e:
             log("STATE_WARN", f"تعذر حفظ ملف الحالة: {e}")
@@ -1783,6 +1810,11 @@ class AboodControlBot:
         )
 
         turnover_str = format_money(turnover_val)
+        if src == "ALL":
+            ne_count = sum(int(v) for v in self.service_not_executed.values())
+        else:
+            ne_count = int(self.service_not_executed.get(src, 0))
+        ne_line = f"┃ ⚠️ <b>لم تُنفَّذ (سوق مغلق/خطأ):</b> <b>{ne_count}</b>\n" if ne_count else ""
 
         return (
             f"╭━━━[ 🛡 <b>عبود تريدينج</b> ]━━━╮\n"
@@ -1793,6 +1825,7 @@ class AboodControlBot:
             f"┃ 🎯 <b>WIN RATE:</b> <b>{win_rate:.1f}%</b>  |  📡 <b>TRADES:</b> <b>{total_signals}</b>\n"
             f"┃ 🟢 <b>{win_count} WINS</b>      🔴 <b>{loss_count} LOSSES</b>\n"
             f"┃ 💵 <b>عائد التداول:</b> <b>${turnover_str}</b>\n"
+            f"{ne_line}"
             f"┣━━━━━━━━━━━━━━━━━━━━━━━┫\n"
             f"┃ 📋 <b>BREAKDOWN</b>   |   🔥 <b>BEST STREAK: {best_streak} WINS</b>\n"
             f"┃ 🟢 <b>SURE SHOT</b>  {make_progress_bar(sure_shot, total_signals)}  <b>{sure_shot}</b> ({pct(sure_shot)}%)\n"
@@ -1900,6 +1933,42 @@ class AboodControlBot:
 
     def get_server_now(self) -> float:
         return time.time() + self.server_hour_shift
+
+    def _update_clock_skew(self, msg_date):
+        """يقيس فرق ساعة الجهاز عن خادم تليجرام (timestamp الرسالة موثوق) ويصحّح الإشارات به."""
+        try:
+            if msg_date is None:
+                return
+            d = float(msg_date.timestamp()) - time.time()
+            if abs(d) > 900.0:
+                return
+            self.tg_clock_skew = d if self.tg_clock_skew == 0.0 else (0.9 * self.tg_clock_skew + 0.1 * d)
+            if abs(self.tg_clock_skew) > 10.0 and (time.time() - self._skew_diag_at) > 600.0:
+                self._skew_diag_at = time.time()
+                self.diag("CLOCK", f"فرق ساعة الجهاز عن تليجرام {self.tg_clock_skew:+.1f}ث — يُصحَّح تلقائيًا")
+        except Exception:
+            pass
+
+    async def _notify_service_off(self, code: str, text: str):
+        """تنبيه (مرة كل 10 دقائق) عند وصول إشارة لخدمة متوقفة — بدل الرفض الصامت."""
+        now_ep = time.time()
+        if (now_ep - float(self._last_off_notice.get(code, 0) or 0)) < 600.0:
+            return
+        self._last_off_notice[code] = now_ep
+        await self.send_admin(
+            f"⚠️ <b>وصلت رسالة من قناة {SERVICE_TITLES.get(code, code)} لكن الخدمة متوقفة (🔴)</b>\n"
+            f"<i>فعّلها من لوحة الخدمة كي تُنشر الإشارة وتُنفَّذ.</i>\n"
+            f"<code>{html.escape((text or '')[:80])}</code>"
+        )
+
+    def diag(self, tag: str, text: str):
+        """سطر تشخيصي قصير يظهر في «تحديث الحالة» ويُكتب في اللوج أيضًا."""
+        try:
+            stamp = datetime.now(tz=TZ_UTC3).strftime("%H:%M:%S")
+            self.channel_diag.append(f"{stamp} [{tag}] {text}")
+        except Exception:
+            pass
+        log(tag, text)
 
     def refresh_mode_state(self):
         if self.active_trades:
@@ -2171,6 +2240,13 @@ class AboodControlBot:
                 ],
             ]
 
+        if code in ("FUTURE", "JOCKER15M", "JOCKER1M", "THUGURAT"):
+            rows.append([
+                {"text": f"🔁 إعادة المحاولة عند فشل الدخول: {'🟢' if self.entry_retry_enabled else '🔴'}",
+                 "callback_data": "toggle_entry_retry"},
+                {"text": f"⚠️ غير منفذة: {self.service_not_executed.get(code, 0)}",
+                 "callback_data": f"svc_panel_{code}"},
+            ])
         rows.append([
             {"text": f"📊 إحصائيات الخدمة", "callback_data": f"stats_view_{code}"},
             {"text": f"🗑️ تصفير الخدمة", "callback_data": f"stats_reset_{code}"},
@@ -2217,12 +2293,17 @@ class AboodControlBot:
         wins = sum(1 for r in recs if r["result"] == "WIN")
         rate = (wins / total * 100.0) if total else 0.0
 
+        not_exec_line = ""
+        if code in ("FUTURE", "JOCKER15M", "JOCKER1M", "THUGURAT"):
+            not_exec_line = f"⚠️ <b>لم تُنفَّذ (سوق مغلق/خطأ):</b> <code>{self.service_not_executed.get(code, 0)}</code> |          🔁 <b>إعادة المحاولة:</b> {'🟢' if self.entry_retry_enabled else '🔴'}\n"
+
         header = (
             f"⚙️ <b>إعدادات خدمة {SERVICE_TITLES[code]}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🔌 <b>الحالة:</b> {on_txt}\n"
             f"👤 <b>الحساب:</b> <b>{html.escape(acc['name'])}</b> ({acc_mode_str})\n"
             f"📊 <b>إحصائيات اليوم:</b> <code>{wins}/{total}</code> ({rate:.1f}%) | 💵 <code>${format_money(turn)}</code>\n"
+            f"{not_exec_line}"
             f"━━━━━━━━━━━━━━━━━━━━\n"
         )
 
@@ -2311,6 +2392,11 @@ class AboodControlBot:
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🎯 <b>الحدود:</b> {limits_status} | 🛡️ <b>التعزيز:</b> {boost_status}\n"
             f"<i>اضغط على اسم أي خدمة لفتح لوحة إعداداتها وحدها.</i>"
+            + ((
+                f"\n━━━━━━━━━━━━━━━━━━━━\n"
+                f"🩺 <b>آخر أحداث القنوات:</b>\n"
+                + "\n".join(html.escape(x) for x in list(self.channel_diag)[-8:])
+            ) if self.channel_diag else "")
         )
 
     async def ingest_future_signals_text(self, text: str):
@@ -3586,6 +3672,16 @@ class AboodControlBot:
                     self.reset_thugurat_session("انتهاء مهلة اعتماد الجلسة (15 دقيقة)")
                 elif self.thugurat_session_state == "ACTIVE" and last and (now_ep - last) > 1800:
                     self.reset_thugurat_session("لا رسائل منذ 30 دقيقة — تصفير تلقائي")
+
+                # نبض القنوات: تنبيه إذا لم تصل أي رسالة من خدمة مفعّلة لفترة طويلة
+                for _code in ("JOCKER1M", "JOCKER15M"):
+                    if not self.svc_enabled.get(_code, False):
+                        continue
+                    _last = float(self.last_channel_msg.get(_code, 0) or 0)
+                    if _last and (now_ep - _last) > 1200:
+                        if (now_ep - float(self._last_off_notice.get(f"hb_{_code}", 0) or 0)) > 1200:
+                            self._last_off_notice[f"hb_{_code}"] = now_ep
+                            self.diag("HEARTBEAT", f"لا رسائل من قناة {SERVICE_TITLES.get(_code, _code)} منذ {int((now_ep - _last) / 60)} دقيقة — تحقق من الاتصال/الاشتراك")
             except Exception as e:
                 log("THUGURAT_WD_ERR", f"{e}")
 
@@ -3594,19 +3690,19 @@ class AboodControlBot:
     # ==========================================
     async def handle_jocker1m_message(self, text: str, source: str = "live"):
         if not self.svc_enabled.get("JOCKER1M", False):
+            self.diag("J1_SKIP", "الخدمة متوقفة (🔴) — لم تُعالج")
             return
         parsed = parse_jocker1m_signal(text, datetime.now(tz=TZ_UTC3))
         if not parsed:
-            log("JOCKER1M_SKIP", f"رسالة ليست إشارة (نتيجة/دردشة): {(text or '')[:60]!r}")
+            self.diag("J1_SKIP", f"ليست إشارة (نتيجة/دردشة): {(text or '')[:40]!r}")
             return
         left = parsed["entry_epoch_utc"] - time.time()
-        log(
-            "JOCKER1M_RX",
-            f"📥 إشارة جوكر 1 دقيقة: {parsed['raw_pair']} {parsed['direction'].upper()} "
-            f"وقت الدخول {parsed['entry_time_utc3_str']} [UTC+3] (متبقي {int(left)}ث)"
+        self.diag(
+            "J1_SIG",
+            f"{parsed['raw_pair']} {parsed['direction'].upper()} | دخول {parsed['entry_time_utc3_str']} | متبقي {int(left)}ث"
         )
         if left < -5.0:
-            log("JOCKER1M_EXPIRED", f"تجاهل إشارة جوكر 1 دقيقة انتهى وقتها: {parsed['raw_pair']} {parsed['entry_time_utc3_str']}")
+            self.diag("J1_LATE", f"انتهى وقت الإشارة (تأخر {int(-left)}ث) — تُهمَل")
             return
         self.enqueue_service_signal("JOCKER1M", parsed, source=source)
 
@@ -3731,6 +3827,18 @@ class AboodControlBot:
         else:
             log("CHANNEL_ERR", f"فشل النشر في القناة: {res}")
             return None
+
+    async def _supervise(self, coro_factory, name: str):
+        """يضمن ألا تتوقف مهمة حيوية للأبد: يعيد تشغيلها عند أي خطأ غير متوقع."""
+        while True:
+            try:
+                await coro_factory()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log("SUPERVISOR", f"⚠️ توقفت [{name}] — إعادة تشغيلها خلال ثانية: {e}")
+                self.diag("SUPERVISOR", f"{name} أُعيد تشغيلها بعد خطأ: {str(e)[:50]}")
+                await asyncio.sleep(1.0)
 
     async def channel_sender_worker(self):
         while True:
@@ -4138,6 +4246,12 @@ class AboodControlBot:
                         elif data == "set_thugurat_win_target":
                             self.awaiting_input = "WIN_TARGET_THUGURAT"
                             await self.send_admin("🔢 أرسل <b>عدد الصفقات الرابحة المطلوبة</b> لخدمة الثغرات (مثال: <code>4</code>):")
+                            continue
+                        elif data == "toggle_entry_retry":
+                            self.entry_retry_enabled = not self.entry_retry_enabled
+                            self._save_bot_state()
+                            self.diag("RETRY", f"إعادة المحاولة عند فشل الدخول: {'🟢 مفعّلة' if self.entry_retry_enabled else '🔴 متوقفة'}")
+                            await self.edit_panel_message(msg_id, self.selected_service_view or "FUTURE")
                             continue
                         elif data == "set_future_channel":
                             self.awaiting_input = "FUTURE_CHANNEL_ID"
@@ -5403,18 +5517,20 @@ class AboodControlBot:
             if (q.get("base_code") == item["base_code"] and q.get("is_otc") == item["is_otc"]
                     and q.get("direction") == item["direction"]
                     and abs(float(q.get("entry_epoch_utc", 0)) - float(item["entry_epoch_utc"])) < 2.0):
-                log("JOCKER_DUP", f"تجاهل تكرار إشارة {code} ({item['raw_pair']} {item['entry_time_utc3_str']}) — نفس الاتجاه والوقت")
+                self.diag("DUP", f"{code} {item['raw_pair']} {item['entry_time_utc3_str']} — مكررة (نفس الاتجاه والوقت)")
                 return False
+        # تصحيح فرق الساعة: نحوّل وقت الدخول إلى ساعة الجهاز حتى لا يُرفض كمتأخر
+        if self.tg_clock_skew:
+            item["entry_epoch_utc"] = float(item["entry_epoch_utc"]) - float(self.tg_clock_skew)
         uid = self.enqueue_new_signal(self.build_service_signal_card(code, item))
         item["signal_uid"] = uid
         item["received_from"] = source
         queue.append(item)
         queue.sort(key=lambda x: x["entry_epoch_utc"])
         self.refresh_mode_state()
-        log(
-            "JOCKER_QUEUED",
-            f"🃏 [{code}] بطاقة نُشرت بالقناة وجدولة دخول {item['raw_pair']} "
-            f"{item['direction'].upper()} الساعة {item['entry_time_utc3_str']} [UTC+3] (المصدر: {source})"
+        self.diag(
+            "QUEUED",
+            f"{code} {item['raw_pair']} {item['direction'].upper()} | {item['entry_time_utc3_str']} | نُشرت وجُدولت ({source})"
         )
         return True
 
@@ -5771,9 +5887,6 @@ class AboodControlBot:
             ))
             return
 
-        req_id = int(time.time() * 1000) + self.trade_seq
-        is_demo_flag = 1 if self.is_demo_mode else 0
-
         await self.ensure_subscribed(asset)
 
         self.trade_seq += 1
@@ -5820,6 +5933,15 @@ class AboodControlBot:
             "is_cont": is_cont_entry,
             "source": trade_source,
             "duration_sec": duration_sec,
+            # --- تأكيد الدخول من المنصة ---
+            "req_id": None,
+            "order_confirmed": False,
+            "order_id": None,
+            "order_failed": False,
+            "fail_reason": "",
+            "retry_count": 0,
+            "entry_srv": now_srv,
+            "is_service": trade_source in ("FUTURE", "JOCKER15M", "JOCKER1M", "THUGURAT"),
         }
         self.active_trades.append(trade_obj)
         self.refresh_mode_state()
@@ -5837,17 +5959,7 @@ class AboodControlBot:
         self.current_cycle_spent += amount
         self._save_bot_state()
 
-        order_payload = {
-            "asset": asset,
-            "amount": amount,
-            "action": direction,
-            "isDemo": is_demo_flag,
-            "requestId": req_id,
-            "optionType": 100,
-            "time": int(duration_sec)
-        }
-
-        await self.ws.send(f'42["openOrder",{json.dumps(order_payload)}]')
+        await self._send_order(trade_obj)
 
         mode_tag = "DEMO" if self.is_demo_mode else "LIVE"
         src_tag = trade_source
@@ -5857,6 +5969,115 @@ class AboodControlBot:
             f"⚡ تنفيذ [{src_tag}|{mode_tag}]{tag_note} | {sig_sym} | {dir_text} | المبلغ: ${amount} | "
             f"سعر الفتح: {entry_price} | [محاولة {g_idx + 1}/{len(ladder)}]"
         )
+
+    def _trade_alive(self, trade: dict) -> bool:
+        return any(t is trade for t in self.active_trades)
+
+    async def _send_order(self, trade: dict):
+        """يرسل أمر الفتح للمنصة (يُستخدم أيضًا في إعادة المحاولة)."""
+        self.trade_seq += 1
+        trade["req_id"] = int(time.time() * 1000) + self.trade_seq
+        trade["order_sent_at"] = time.time()
+        payload = {
+            "asset": trade["asset"],
+            "amount": trade["amount"],
+            "action": trade["direction"],
+            "isDemo": 1 if self.is_demo_mode else 0,
+            "requestId": trade["req_id"],
+            "optionType": 100,
+            "time": int(trade.get("duration_sec") or TRADE_DURATION),
+        }
+        await self.ws.send(f'42["openOrder",{json.dumps(payload)}]')
+
+    async def _retry_entry(self, trade: dict):
+        """إعادة محاولة الدخول عدة مرات خلال أول ~15 ثانية إذا رفضت المنصة الأمر."""
+        if not self.entry_retry_enabled:
+            return
+        if id(trade) in self._retrying_trades:
+            return
+        self._retrying_trades.add(id(trade))
+        try:
+            deadline = float(trade.get("entry_srv") or 0) + float(self.entry_retry_window)
+            while self._trade_alive(trade) and not trade.get("order_confirmed") and self.is_running:
+                if self.get_server_now() > deadline:
+                    break
+                if int(trade.get("retry_count", 0)) >= 10:
+                    break
+                await asyncio.sleep(float(self.entry_retry_interval))
+                if not self._trade_alive(trade) or trade.get("order_confirmed"):
+                    break
+                if not self.ws or not self.authenticated:
+                    break
+                trade["retry_count"] = int(trade.get("retry_count", 0)) + 1
+                try:
+                    await self._send_order(trade)
+                    self.diag("ORDER_RETRY", f"محاولة {trade['retry_count']} لإعادة دخول {trade['asset']}")
+                except Exception as e:
+                    self.diag("ORDER_RETRY_ERR", f"{trade['asset']}: {str(e)[:60]}")
+                    break
+        finally:
+            self._retrying_trades.discard(id(trade))
+
+    def _on_order_failed(self, data: dict):
+        """عند رفض المنصة للدخول: لا نحتسبها خسارة، ونعيد المحاولة إن كان الإعداد مفعّلًا."""
+        try:
+            data = data or {}
+            req = data.get("requestId") or data.get("request_id") or data.get("requestID")
+            asset = data.get("asset")
+            trade = None
+            if req is not None:
+                for t in reversed(self.active_trades):
+                    if str(t.get("req_id")) == str(req):
+                        trade = t
+                        break
+            if trade is None and asset:
+                for t in reversed(self.active_trades):
+                    if t["asset"] == asset and not t.get("order_confirmed"):
+                        trade = t
+                        break
+            reason = data.get("error") or data.get("message") or data.get("description") or "رفض من المنصة"
+            if trade is None:
+                self.diag("ORDER_FAIL", f"رفض دخول بدون صفقة مطابقة: {str(data)[:70]}")
+                return
+            trade["order_failed"] = True
+            trade["fail_reason"] = str(reason)[:120]
+            self.diag("ORDER_FAIL", f"{trade['asset']} | {trade['fail_reason']}")
+            if trade.get("is_service"):
+                asyncio.create_task(self._retry_entry(trade))
+        except Exception as e:
+            self.diag("ORDER_FAIL_ERR", str(e)[:80])
+
+    async def _finalize_not_executed(self, trade: dict, reason: str):
+        """إنهاء صفقة لم تُفتح فعلًا: لا نتيجة خسارة، وعدّاد «غير منفذة»، وإشعار في القناة."""
+        if self._trade_alive(trade):
+            self.active_trades.remove(trade)
+        src = trade.get("source", "CHESS")
+        if src in self.service_not_executed:
+            self.service_not_executed[src] = int(self.service_not_executed.get(src, 0)) + 1
+        amount = float(trade.get("amount") or 0)
+        if src == "FUTURE":
+            self.future_total_turnover = max(0.0, self.future_total_turnover - amount)
+        elif src == "JOCKER15M":
+            self.jocker_total_turnover = max(0.0, self.jocker_total_turnover - amount)
+        elif src == "JOCKER1M":
+            self.jocker1m_total_turnover = max(0.0, self.jocker1m_total_turnover - amount)
+        elif src == "THUGURAT":
+            self.thugurat_total_turnover = max(0.0, self.thugurat_total_turnover - amount)
+        self.current_cycle_spent = max(0.0, self.current_cycle_spent - amount)
+        self._save_bot_state()
+        sym = self.format_signal_symbol(trade["asset"])
+        entry_str = self._trade_entry_str(trade)
+        title = {"FUTURE": "الإشارات المستقبلية", "JOCKER1M": "جوكر 1 دقيقة",
+                 "JOCKER15M": "جوكر 15 دقيقة", "THUGURAT": "الثغرات"}.get(src, src)
+        text = (
+            f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
+            f"┃ 🃏 <b>{title}</b>\n"
+            f"┃ 🏛 <code>{sym}</code> | ⏰ <code>{entry_str}</code> [UTC+3]\n"
+            f"┃ ⚠️ <b>لم يتم التنفيذ — {reason}</b>\n"
+            f"╰━━━━━━━━━━━━━━━╯"
+        )
+        self.enqueue_signal_reply(trade.get("signal_uid"), text)
+        self.diag("NOT_EXEC", f"{sym} {entry_str} — {reason}")
 
     def evaluate_trade_result(self, trade: dict) -> str:
         asset = trade["asset"]
@@ -5896,6 +6117,18 @@ class AboodControlBot:
             now_utc = time.time()
             server_now = self.get_server_now()
 
+            # 2.0) صفقات خدمة لم يتأكد دخولها من المنصة → «لم يتم التنفيذ» (ليست خسارة)
+            for _tr in list(self.active_trades):
+                if not _tr.get("is_service"):
+                    continue
+                if _tr.get("order_confirmed") or _tr.get("price_confirmed"):
+                    continue
+                if not (_tr.get("order_failed") or _tr.get("entry_price") is None):
+                    continue
+                _deadline = float(_tr.get("entry_srv") or 0) + float(self.entry_retry_window)
+                if self.get_server_now() > _deadline:
+                    await self._finalize_not_executed(_tr, "السوق مغلق / خطأ المنصة")
+
             deadlines = []
             if self.active_trades:
                 deadlines.append(min((t["close_ts"] - self.entry_lead_seconds) - server_now for t in self.active_trades))
@@ -5915,6 +6148,9 @@ class AboodControlBot:
                 earliest_thg = min(t["entry_epoch_utc"] for t in self.thugurat_pending_queue)
                 deadlines.append(earliest_thg - now_utc)
 
+            if not deadlines:
+                await asyncio.sleep(0.02)
+                continue
             min_remaining = min(deadlines)
             if min_remaining > 1.5:
                 await asyncio.sleep(0.02)
@@ -5946,6 +6182,11 @@ class AboodControlBot:
                     is_cont = trade["is_cont"]
                     t_source = trade.get("source", "CHESS")
                     t_dur = int(trade.get("duration_sec", TRADE_DURATION))
+
+                    if trade.get("is_service") and not (trade.get("order_confirmed") or trade.get("price_confirmed")):
+                        # صفقة لم يؤكدها السوق: لا تُقيَّم ولا تُحتسب خسارة
+                        await self._finalize_not_executed(trade, "السوق مغلق / خطأ المنصة")
+                        continue
 
                     result = self.evaluate_trade_result(trade)
                     attempt_num = g_idx + 1
@@ -6660,6 +6901,11 @@ class AboodControlBot:
                 )
 
     async def handle_payload(self, event_name: str, data):
+        _ev = (event_name or "").lower()
+        if ("order" in _ev) and (("error" in _ev) or ("fail" in _ev) or ("reject" in _ev)):
+            self._on_order_failed(data if isinstance(data, dict) else {})
+            return
+
         if event_name == "successauth":
             self.authenticated = True
             acc = self.get_active_account()
@@ -6683,14 +6929,35 @@ class AboodControlBot:
         if event_name == "successopenOrder" and isinstance(data, dict):
             order_asset = data.get("asset")
             open_p = data.get("openPrice")
-            if open_p is not None:
-                matched = False
+            req = data.get("requestId") or data.get("request_id")
+            trade_conf = None
+            if req is not None:
                 for t in reversed(self.active_trades):
-                    if t["asset"] == order_asset and not t["price_confirmed"]:
-                        t["entry_price"] = float(open_p)
-                        t["price_confirmed"] = True
-                        matched = True
+                    if str(t.get("req_id")) == str(req):
+                        trade_conf = t
                         break
+            if trade_conf is None:
+                for t in reversed(self.active_trades):
+                    if t["asset"] == order_asset and not t.get("order_confirmed"):
+                        trade_conf = t
+                        break
+            if trade_conf is not None:
+                trade_conf["order_confirmed"] = True
+                trade_conf["order_id"] = data.get("id")
+                trade_conf["order_failed"] = False
+                if open_p is not None:
+                    trade_conf["entry_price"] = float(open_p)
+                    trade_conf["price_confirmed"] = True
+                self.diag("ORDER_OK", f"{order_asset} | ID={data.get('id')} | ${data.get('amount')}")
+            if open_p is not None:
+                matched = trade_conf is not None
+                if not matched:
+                    for t in reversed(self.active_trades):
+                        if t["asset"] == order_asset and not t["price_confirmed"]:
+                            t["entry_price"] = float(open_p)
+                            t["price_confirmed"] = True
+                            matched = True
+                            break
                 if not matched and self.active_trades:
                     self.active_trades[-1]["entry_price"] = float(open_p)
 
@@ -6930,12 +7197,19 @@ class AboodControlBot:
                     try:
                         msg = event.message
                         txt = (msg.raw_text or "").strip()
+                        self._update_clock_skew(getattr(msg, "date", None))
                         chat = await event.get_chat()
                         cid = str(getattr(chat, "id", ""))
                         clean_cid = cid.replace("-100", "")
 
                         # ---------- خدمة الثغرات (نصوص + ملصقات) ----------
                         if self.same_channel(cid, self.thugurat_chat_id):
+                            self.last_channel_msg["THUGURAT"] = time.time()
+                            self.diag("THG_RX", f"{clean_cid} | {(txt or '<ملصق>')[:40]!r}")
+                            if not self.svc_enabled.get("THUGURAT", False):
+                                self.diag("THG_SKIP", "الخدمة متوقفة (🔴) — لم تُعالج")
+                                await self._notify_service_off("THUGURAT", txt)
+                                return
                             sticker = self._extract_sticker_info(msg)
                             if not txt and not sticker:
                                 return
@@ -6950,7 +7224,13 @@ class AboodControlBot:
 
                         # ---------- جوكر 15 دقيقة ----------
                         if self.same_channel(cid, self.jocker_chat_id):
-                            if not txt or not self.svc_enabled.get("JOCKER15M", False):
+                            if not txt:
+                                return
+                            self.last_channel_msg["JOCKER15M"] = time.time()
+                            self.diag("J15_RX", f"{clean_cid} | {txt[:40]!r}")
+                            if not self.svc_enabled.get("JOCKER15M", False):
+                                self.diag("J15_SKIP", "الخدمة متوقفة (🔴) — لم تُعالج")
+                                await self._notify_service_off("JOCKER15M", txt)
                                 return
                             j_key = f"joc_{clean_cid}_{msg.id}"
                             if j_key in self.jocker_recent_ids:
@@ -6959,24 +7239,30 @@ class AboodControlBot:
                             if len(self.jocker_recent_ids) > 800:
                                 self.jocker_recent_ids.clear()
                             if self._is_service_result_message(txt):
-                                log("JOCKER15M_RESULT", f"رسالة نتيجة في قناة جوكر 15 (ليست إشارة): {txt[:50]!r}")
+                                self.diag("J15_RESULT", f"رسالة نتيجة — ليست إشارة: {txt[:40]!r}")
                                 return
                             j_parsed = parse_jocker15m_signal(txt, datetime.now(tz=TZ_UTC3))
                             if not j_parsed:
-                                log("JOCKER15M_SKIP", f"رسالة ليست إشارة 15M: {txt[:60]!r}")
+                                self.diag("J15_SKIP", f"ليست إشارة 15M (لا زوج/وقت/اتجاه): {txt[:40]!r}")
                                 return
                             left = j_parsed["entry_epoch_utc"] - time.time()
-                            log("JOCKER15M_RX", f"📥 إشارة جوكر 15: {j_parsed['raw_pair']} {j_parsed['direction'].upper()} "
-                                                f"وقت الدخول {j_parsed['entry_time_utc3_str']} (متبقي {int(left)}ث)")
+                            self.diag("J15_SIG", f"{j_parsed['raw_pair']} {j_parsed['direction'].upper()} | "
+                                                 f"دخول {j_parsed['entry_time_utc3_str']} | متبقي {int(left)}ث")
                             if left < -5.0:
-                                log("JOCKER15M_EXPIRED", f"تجاهل إشارة 15M انتهى وقتها: {j_parsed['entry_time_utc3_str']}")
+                                self.diag("J15_LATE", f"انتهى وقت الإشارة (تأخر {int(-left)}ث) — تُهمَل")
                                 return
                             self.enqueue_service_signal("JOCKER15M", j_parsed, source="live")
                             return
 
                         # ---------- جوكر 1 دقيقة ----------
                         if self.same_channel(cid, self.jocker1m_chat_id):
-                            if not txt or not self.svc_enabled.get("JOCKER1M", False):
+                            if not txt:
+                                return
+                            self.last_channel_msg["JOCKER1M"] = time.time()
+                            self.diag("J1_RX", f"{clean_cid} | {txt[:40]!r}")
+                            if not self.svc_enabled.get("JOCKER1M", False):
+                                self.diag("J1_SKIP", "الخدمة متوقفة (🔴) — لم تُعالج")
+                                await self._notify_service_off("JOCKER1M", txt)
                                 return
                             j1_key = f"j1m_{clean_cid}_{msg.id}"
                             if j1_key in self.jocker1m_recent_ids:
@@ -7085,9 +7371,9 @@ class AboodControlBot:
         async with aiohttp.ClientSession(connector=connector) as http_session:
             self.http_session = http_session
             asyncio.create_task(self.channel_sender_worker())
-            asyncio.create_task(self.telegram_polling_loop())
-            asyncio.create_task(self.telethon_channel_listener_loop())
-            asyncio.create_task(self.precision_entry_watcher())
+            asyncio.create_task(self._supervise(self.telegram_polling_loop, "بوت التلجرام"))
+            asyncio.create_task(self._supervise(self.telethon_channel_listener_loop, "مستمع القنوات"))
+            asyncio.create_task(self._supervise(self.precision_entry_watcher, "مراقب التنفيذ"))
             asyncio.create_task(self.thugurat_session_watchdog_loop())
             asyncio.create_task(self.daily_midnight_stats_scheduler())
             asyncio.create_task(self.future_three_daily_watcher_loop())
