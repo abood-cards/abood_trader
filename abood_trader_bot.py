@@ -18,6 +18,7 @@ import websockets
 try:
     from telethon import TelegramClient, events
     from telethon.sessions import StringSession
+    from telethon.utils import resolve_bot_file_id
     TELETHON_AVAILABLE = True
 except ImportError:
     TELETHON_AVAILABLE = False
@@ -789,7 +790,13 @@ class AboodControlBot:
         self.exploit_session_active = False
         self.exploit_draft_signal = {}
         self.exploit_pending_queue = []
-        self.exploit_recent_ids = set()
+        self.exploit_phase = "WAIT_WARNING"
+        self.exploit_phase_at = 0.0
+        self.exploit_end_marker = None
+        self.exploit_recent_ids = OrderedDict()
+        self.exploit_stickers = {"call": set(), "put": set()}
+        self.exploit_latest_tick = {}
+        self.exploit_telethon_client = None
         self.exploit_stats_date = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
         self.exploit_daily_records = []
         self.exploit_total_turnover = 0.0
@@ -1047,7 +1054,12 @@ class AboodControlBot:
                     self.jocker1m_daily_records = list(st.get("jocker1m_daily_records", []))
                     self.jocker1m_total_turnover = float(st.get("jocker1m_total_turnover", 0.0))
                 if st.get("exploit_chat_id"):
-                    self.exploit_chat_id = str(st["exploit_chat_id"]).strip()
+                    self.exploit_chat_id = os.getenv("EXPLOITS_CHAT_ID", "").strip() or str(st["exploit_chat_id"]).strip()
+                saved_stickers = st.get("exploit_stickers", {})
+                for action in ("call", "put"):
+                    entries = saved_stickers.get(action, []) if isinstance(saved_stickers, dict) else []
+                    if isinstance(entries, list):
+                        self.exploit_stickers[action].update(x for x in entries[:16] if isinstance(x, str) and re.fullmatch(r"(?:bot|doc):[A-Za-z0-9_-]{1,128}", x))
                 if isinstance(st.get("svc_channel_names"), dict):
                     for k, v in st["svc_channel_names"].items():
                         if k in self.svc_channel_names and str(v).strip():
@@ -1138,6 +1150,7 @@ class AboodControlBot:
                     "jocker1m_daily_records": self.jocker1m_daily_records,
                     "jocker1m_total_turnover": self.jocker1m_total_turnover,
                     "exploit_chat_id": self.exploit_chat_id,
+                    "exploit_stickers": {k: sorted(v) for k, v in self.exploit_stickers.items()},
                     "svc_channel_names": self.svc_channel_names,
                     "jocker_stats_date": self.jocker_stats_date,
                     "jocker_daily_records": self.jocker_daily_records,
@@ -1557,6 +1570,7 @@ class AboodControlBot:
         self.limit_start_balance = None
         self.reset_boost_state(reset_peak=True)
         self.full_reset_to_scanning("تغيير الحساب أو وضع التداول")
+        self._reset_external_session()
         for queue in (self.future_pending_queue, self.jocker1m_pending_queue, self.jocker_pending_queue, self.exploit_pending_queue):
             queue.clear()
         self._sync_active_auth_frame()
@@ -2181,11 +2195,11 @@ class AboodControlBot:
             svc_specific_rows = [
                 [
                     {"text": f"💵 المبلغ (${cur_amt:g})", "callback_data": "set_exploit_amount"},
-                    {"text": f"🔁 التدبيلات ({cur_stp})", "callback_data": "set_exploit_steps"}
+                    {"text": "📢 قناة الثغرات", "callback_data": "set_exploit_chat"}
                 ],
                 [
-                    {"text": f"✖️ المضاعف ({emult_lbl})", "callback_data": "set_exploit_mult"},
-                    {"text": "📢 قناة الثغرات", "callback_data": "set_exploit_chat"}
+                    {"text": "🟢 تسجيل ملصق الشراء", "callback_data": "external_sticker_call"},
+                    {"text": "🔴 تسجيل ملصق البيع", "callback_data": "external_sticker_put"}
                 ]
             ]
         elif cur_view == "FUTURE":
@@ -3713,6 +3727,9 @@ class AboodControlBot:
                     if c_post:
                         post_chat = c_post.get("chat", {})
                         post_text = (c_post.get("text") or c_post.get("caption") or "").strip()
+                        if update.get("channel_post") and self._is_external_source(post_chat.get("id"), post_chat.get("username")):
+                            await self.process_exploit_channel_message(post_text, post_chat.get("id"), c_post.get("message_id"),
+                                                                       c_post.get("date"), self._external_bot_keys(c_post.get("sticker")))
                         if post_text:
                             self._ingest_joker_post(post_text, post_chat.get("id"), post_chat.get("username"),
                                                     c_post.get("message_id"), posted_at=c_post.get("date"),
@@ -3992,6 +4009,8 @@ class AboodControlBot:
                                               "JOCKER1M_1M": self.jocker1m_pending_queue, "EXPLOITS": self.exploit_pending_queue}
                                     if sv in queues:
                                         queues[sv].clear()
+                                    if sv == "EXPLOITS":
+                                        self._reset_external_session()
                         elif data.startswith("toggle_svc_payout_"):
                             sv = data.replace("toggle_svc_payout_", "")
                             if sv in self.svc_payout_filter_enabled:
@@ -4042,9 +4061,15 @@ class AboodControlBot:
                             self.awaiting_input = "EXPLOIT_DELAY"
                             await self.send_admin("⏱ أرسل تأخير الدخول بالثواني لخدمة <b>الثغرات</b> (مثال: <code>0.25</code>):")
                             continue
+                        elif data in ("external_sticker_call", "external_sticker_put"):
+                            action = data.rsplit("_", 1)[-1]
+                            self.awaiting_input = "EXTERNAL_STICKER_" + action
+                            label = "الشراء UP/CALL" if action == "call" else "البيع SELL/DOWN"
+                            await self.send_admin(f"وجّه الملصق الأصلي لـ<b>{label}</b> من قناة الثغرات إلى هنا. لا ترسل صورة شاشة.")
+                            continue
                         elif data == "set_exploit_chat":
                             self.awaiting_input = "EXPLOIT_CHAT_ID"
-                            await self.send_admin(f"📢 القناة الحالية للثغرات: <code>{self.exploit_chat_id}</code> — أرسل الآيدي الجديد:")
+                            await self.send_admin(f"📢 قناة الثغرات: <code>{html.escape(self.exploit_chat_id)}</code> — أرسل الآيدي أو @username أو وجّه منشورًا أصليًا:")
                             continue
                         elif data == "exploit_view_queue":
                             if not self.exploit_pending_queue:
@@ -4755,6 +4780,12 @@ class AboodControlBot:
                             continue
                         fwd_origin = msg.get("forward_origin") or {}
                         fwd_chat = msg.get("forward_from_chat") or (fwd_origin.get("chat") if fwd_origin.get("type") == "channel" else None)
+                        if str(self.awaiting_input or "").startswith("EXTERNAL_STICKER_"):
+                            await self._learn_external_sticker(msg, fwd_chat, fwd_origin)
+                            continue
+                        if self.awaiting_input == "EXPLOIT_CHAT_ID" and fwd_chat and fwd_chat.get("type") == "channel":
+                            await self._set_external_source(str(fwd_chat.get("id") or ""))
+                            continue
                         if self._is_matching_signal_source(fwd_chat) and self.awaiting_input != "SIG_SOURCE_CHAT":
                             origin_id = fwd_origin.get("message_id") or msg.get("forward_from_message_id")
                             if text and origin_id is not None:
@@ -5237,10 +5268,8 @@ class AboodControlBot:
                             except ValueError:
                                 pass
                         elif self.awaiting_input == "EXPLOIT_CHAT_ID":
-                            self.exploit_chat_id = text.strip()
-                            self._save_bot_state()
-                            self.awaiting_input = None
-                            await self.send_admin(f"✅ تم تحديث قناة الثغرات إلى <code>{self.exploit_chat_id}</code>.", self.build_main_keyboard())
+                            await self._set_external_source(text)
+                            continue
                         elif self.awaiting_input == "JOCKER_BASE_AMOUNT":
                             try:
                                 val = float(text.replace("$", ""))
@@ -5901,6 +5930,10 @@ class AboodControlBot:
         self.server_hour_shift = round(raw_diff / 3600.0) * 3600.0
 
         self.latest_prices[asset] = price
+        if math.isfinite(price) and price > 0:
+            prev = self.exploit_latest_tick.get(asset)
+            if prev is None or ts >= prev[0]:
+                self.exploit_latest_tick[asset] = (ts, price)
 
         minute_ts = (int(ts) // 60) * 60
         bucket = self.candles[asset].get(minute_ts)
@@ -6023,7 +6056,8 @@ class AboodControlBot:
         is_cont_entry: bool = False,
         cycle_base: float | None = None,
         trade_source: str = "CHESS",
-        duration_sec: int = TRADE_DURATION
+        duration_sec: int = TRADE_DURATION,
+        entry_guard=None,
     ):
         ws = self.ws
         if not ws or not self.authenticated or not self.is_running or self._connection_auth_frame != self.auth_frame:
@@ -6073,6 +6107,9 @@ class AboodControlBot:
             log("ORDER_SKIP", f"{trade_source} | {asset}: تغيّر الاتصال أو الحساب أثناء الاشتراك")
             return False
         if self.check_and_enforce_limits() or not self.svc_enabled.get(trade_source, False):
+            return False
+        if entry_guard is not None and not entry_guard():
+            self.enqueue_signal_reply(signal_uid, "⚠️ لم يُرسل الأمر: انتهت الجلسة أو تغيرت شروط التنفيذ.")
             return False
 
         self.trade_seq += 1
@@ -6266,7 +6303,7 @@ class AboodControlBot:
 
             deadlines = []
             if self.active_trades:
-                deadlines.append(min((t["close_ts"] - self.entry_lead_seconds) - server_now for t in self.active_trades))
+                deadlines.append(min(t["close_ts"] + (1.5 if t.get("source") == "EXPLOITS" else -self.entry_lead_seconds) - server_now for t in self.active_trades))
             if self.locked_candidates and self.svc_enabled.get("CHESS", False):
                 earliest_minute = min(c["target_minute"] for c in self.locked_candidates)
                 deadlines.append((earliest_minute + 60.0 + SERVER_CLOCK_OFFSET - self.entry_lead_seconds) - server_now)
@@ -6295,7 +6332,7 @@ class AboodControlBot:
             # 1) فحص الصفقات النشطة التي حان إغلاقها الآن (للشطرنج وقناة الإشارات)
             # ========================================================
             if self.active_trades:
-                due_trades = [t for t in self.active_trades if (t["close_ts"] - server_now) <= self.entry_lead_seconds]
+                due_trades = [t for t in self.active_trades if t["close_ts"] + (1.5 if t.get("source") == "EXPLOITS" else -self.entry_lead_seconds) <= server_now]
 
                 for trade in due_trades:
                     if not self.is_running:
@@ -6318,6 +6355,9 @@ class AboodControlBot:
                     if not trade.get("order_confirmed") or not trade.get("price_confirmed"):
                         log("ORDER_UNCONFIRMED", f"{t_source} | {asset}: لا تأكيد مطابق؛ لا إعادة ولا تدبيل")
                         self.enqueue_signal_reply(sig_uid, "⚠️ تعذّر التحقق من الأمر أو سعر فتحه. راجع سجل المنصة؛ لم تُرسل تدبيلة.")
+                        continue
+                    if t_source == "EXPLOITS":
+                        self._publish_external_result(trade)
                         continue
                     result = self.evaluate_trade_result(trade)
                     if result == "UNKNOWN":
@@ -7407,120 +7447,177 @@ class AboodControlBot:
             log("JOKER_QUEUED", f"{source} | {item['po_symbol']} | {item['entry_time_utc3_str']} UTC+3 | تم تجهيز البطاقة؛ التداول {'نشط' if self.is_running else 'متوقف'}")
         return handled
 
-    async def process_exploit_channel_message(self, text: str):
-        if not text:
+    def _reset_external_session(self):
+        self.exploit_phase = "WAIT_WARNING"
+        self.exploit_phase_at = 0.0
+        self.exploit_session_active = False
+        self.exploit_draft_signal = {}
+        self.exploit_pending_queue.clear()
+
+    def _is_external_source(self, cid, username):
+        target = str(self.exploit_chat_id or "").strip()
+        if not cid or self._normalize_chat_id_key(cid) == self._normalize_chat_id_key(CHANNEL_ID):
+            return False
+        if target.lstrip("-").isdigit():
+            return self._normalize_chat_id_key(target) == self._normalize_chat_id_key(cid)
+        return bool(target and username and target.lstrip("@").casefold() == str(username).lstrip("@").casefold())
+
+    async def _set_external_source(self, raw):
+        value = str(raw or "").strip()
+        if not re.fullmatch(r"(?:-100)?[1-9]\d{5,15}|@?[A-Za-z][A-Za-z0-9_]{4,}", value):
+            await self.send_admin("أرسل آيدي القناة أو @username أو وجّه منشورًا منها. اسم العرض وحده لا يكفي.")
             return
-        u = text.upper().strip()
-
-        if any(w_k in u for w_k in ("إخلاء المسؤولية", "اخلاء المسؤولية", "تحذير المخاطر", "RISK WARNING")):
-            self.exploit_draft_signal = {}
-            self.enqueue_new_signal(
-                "🛡️ <b>تنبيه مراقبة الثغرات (تم رصد رسالة البداية/التحذير)</b>\n"
-                "📡 البوت نشط ويراقب قناة الثغرات الآن."
-            )
-            log("EXPLOIT_WARN_SEEN", "🛡️ تم رصد رسالة التحذير وإرسال إشعار المراقبة لقناة الشطرنج.")
+        env = os.getenv("EXPLOITS_CHAT_ID", "").strip()
+        if env and self._normalize_chat_id_key(env).lstrip("@").casefold() != self._normalize_chat_id_key(value).lstrip("@").casefold():
+            await self.send_admin("المصدر مضبوط بمتغير الاستضافة <code>EXPLOITS_CHAT_ID</code>، عدّله هناك أولًا.")
             return
+        self.exploit_chat_id = value
+        self.exploit_end_marker = None
+        self._reset_external_session()
+        self._save_bot_state()
+        self.awaiting_input = None
+        await self.send_admin(f"✅ مصدر الثغرات: <code>{html.escape(value)}</code>", self.build_main_keyboard())
 
-        if "بسم الله" in text:
-            self.exploit_session_active = True
-            self.exploit_draft_signal = {}
-            self.enqueue_new_signal("🟢 <b>بسم الله — بدء استقبال إشارات الثغرات (السوق الحقيقي)</b>")
-            log("EXPLOIT_BISMILLAH", "🟢 تم رصد (بسم الله) ونشرها في قناة الشطرنج.")
+    @staticmethod
+    def _external_bot_keys(sticker):
+        keys = set()
+        if not sticker:
+            return keys
+        if sticker.get("file_unique_id"):
+            keys.add("bot:" + str(sticker["file_unique_id"]))
+        if TELETHON_AVAILABLE and sticker.get("file_id"):
+            try:
+                media = resolve_bot_file_id(sticker["file_id"])
+                if media and media.__class__.__name__ == "Document":
+                    keys.add(f"doc:{media.id}")
+            except Exception:
+                pass
+        return keys
+
+    async def _learn_external_sticker(self, msg, origin, forward_origin):
+        setting = self.awaiting_input
+        action = setting.rsplit("_", 1)[-1]
+        if not origin or origin.get("type") != "channel" or not self._is_external_source(origin.get("id"), origin.get("username")) or not msg.get("sticker"):
+            await self.send_admin("لم يُسجَّل الملصق: وجّه الملصق الأصلي من قناة الثغرات المضبوطة، لا لقطة شاشة أو ملصقًا من قناة أخرى.")
             return
-
-        parsed = parse_exploit_signal_step(text, datetime.now(tz=TZ_UTC3))
-        if not parsed:
+        keys = self._external_bot_keys(msg["sticker"])
+        mid = forward_origin.get("message_id") or msg.get("forward_from_message_id")
+        client = self.exploit_telethon_client
+        if client and mid and not any(k.startswith("doc:") for k in keys):
+            try:
+                original = await asyncio.wait_for(client.get_messages(int(origin["id"]), ids=mid), 4)
+                if original and original.sticker:
+                    keys.add(f"doc:{original.sticker.id}")
+            except Exception:
+                pass
+        if self.awaiting_input != setting:
             return
-
-        if parsed.get("_session_end"):
-            self.exploit_session_active = False
-            self.exploit_draft_signal = {}
-            self.exploit_pending_queue.clear()
-            self.svc_enabled["EXPLOITS"] = False
-            self.refresh_mode_state()
-            self.enqueue_new_signal(f"🛑 <b>{html.escape(text.strip()[:350])}</b>")
-            log("EXPLOIT_END", "🛑 وصلت رسالة نهاية الجلسة في الثغرات — إيقاف خدمة الثغرات تلقائيًا.")
-            await self.send_admin(
-                "🛑 <b>انتهت جلسة الثغرات في القناة</b>\n"
-                "📌 تم إيقاف تنفيذ الثغرات تلقائيًا لحين بدء جلسة جديدة.",
-                self.build_main_keyboard()
-            )
+        opposite = "put" if action == "call" else "call"
+        if not keys or keys & self.exploit_stickers[opposite]:
+            await self.send_admin("لم يُسجَّل: الملصق غير صالح أو سبق ربطه بالاتجاه الآخر.")
             return
+        self.exploit_stickers[action] = keys
+        self.awaiting_input = None
+        self._reset_external_session()
+        self._save_bot_state()
+        label = "شراء" if action == "call" else "بيع"
+        support = "Bot API وTelethon" if any(k.startswith("doc:") for k in keys) else "Bot API فقط؛ أعد التسجيل مع اتصال Telethon إذا كان هو المستمع الوحيد"
+        await self.send_admin(f"✅ سُجّل ملصق <b>{label}</b> ({support}).", self.build_main_keyboard())
 
-        if parsed.get("_otc_skipped"):
-            log("EXPLOIT_OTC_SKIP", "⚪ تجاهل زوج OTC لأن خدمة الثغرات تعمل فقط على السوق الحقيقي.")
-            self.exploit_draft_signal = {}
+    def _publish_external_result(self, trade):
+        asset, uid = trade["asset"], trade["signal_uid"]
+        tick = self.exploit_latest_tick.get(asset)
+        if not tick or abs(tick[0] - trade["close_ts"]) > 3:
+            self.enqueue_signal_reply(uid, "⚠️ لا يتوفر سعر قريب من وقت الإغلاق؛ راجع نتيجة الصفقة في المنصة.")
             return
+        close, entry = tick[1], trade["entry_price"]
+        outcome = "DRAW" if close == entry else ("WIN" if (close > entry) == (trade["direction"] == "call") else "LOSS")
+        if outcome != "DRAW":
+            self.record_trade_outcome(self.format_signal_symbol(asset), outcome == "WIN", 1, "EXPLOITS")
+        self.enqueue_signal_reply(uid, f"<code>{html.escape(asset)}</code> | <b>{outcome} (تقديري من أسعار المنصة)</b>")
 
-        if not self.svc_enabled.get("EXPLOITS", False) or not self.is_running:
+    async def process_exploit_channel_message(self, text, chat_id, message_id, posted_at, sticker_keys=None):
+        if not self.svc_enabled.get("EXPLOITS", False) or not chat_id or not message_id:
             return
-
-        if parsed.get("base_code"):
-            prev_dur = self.exploit_draft_signal.get("duration_sec", 60)
-            prev_ep = self.exploit_draft_signal.get("entry_epoch_utc")
-            prev_t = self.exploit_draft_signal.get("entry_time_utc3_str", "")
-            self.exploit_draft_signal = {
-                "base_code": parsed["base_code"],
-                "raw_pair": parsed["raw_pair"],
-                "duration_sec": parsed.get("duration_sec") or prev_dur,
-                "entry_epoch_utc": parsed.get("entry_epoch_utc") or prev_ep,
-                "entry_time_utc3_str": parsed.get("entry_time_utc3_str") or prev_t,
-            }
-            self.enqueue_new_signal(f"🏛 <b>ثغرة — الزوج:</b> <code>{html.escape(parsed['raw_pair'])}</code>")
-
-        if parsed.get("duration_sec"):
-            self.exploit_draft_signal["duration_sec"] = parsed["duration_sec"]
-            self.enqueue_new_signal(f"⏱ <b>ثغرة — المدة:</b> <code>{parsed['duration_sec'] // 60}M</code>")
-
-        if parsed.get("entry_epoch_utc"):
-            self.exploit_draft_signal["entry_epoch_utc"] = parsed["entry_epoch_utc"]
-            self.exploit_draft_signal["entry_time_utc3_str"] = parsed["entry_time_utc3_str"]
-
-        if parsed.get("direction"):
-            self.exploit_draft_signal["direction"] = parsed["direction"]
-            d_txt = "🔴 SELL / PUT (بيع)" if parsed["direction"] == "put" else "🟢 CALL / UP (شراء)"
-            self.enqueue_new_signal(f"🎯 <b>ثغرة — الاتجاه:</b> {d_txt}")
-
+        try:
+            stamp = posted_at.timestamp() if isinstance(posted_at, datetime) else float(posted_at)
+            mid = int(message_id)
+        except (ValueError, TypeError, OverflowError):
+            return
+        now = time.time()
+        if not math.isfinite(stamp) or not -5 <= now - stamp <= 120:
+            return
+        marker = (stamp, mid)
+        if self.exploit_end_marker is not None and marker <= self.exploit_end_marker:
+            return
+        key = (self._normalize_chat_id_key(chat_id), mid)
+        if key in self.exploit_recent_ids:
+            return
+        if sticker_keys and not any(keys & sticker_keys for keys in self.exploit_stickers.values()):
+            if self.exploit_phase == "ACTIVE" and self.exploit_draft_signal.get("duration"):
+                log("EXTERNAL_STICKER_UNKNOWN", "تجاهل ملصق غير مسجل؛ تأكد من تسجيل الملصق للمستمع المستخدم")
+            return
+        self.exploit_recent_ids[key] = None
+        if len(self.exploit_recent_ids) > 2048:
+            self.exploit_recent_ids.popitem(last=False)
+        cleaned = " ".join((text or "").translate(dict.fromkeys(map(ord, "ًٌٍَُِّْـ"))).split())
+        if self.exploit_phase_at and now - self.exploit_phase_at > 8 * 3600:
+            self._reset_external_session()
+        if re.match(r"^[^\w]*انته[تى]\s+جلس[ةه]\s+(?:الإشارات|الاشارات)\b", cleaned):
+            self.exploit_end_marker = marker
+            if self.exploit_phase != "WAIT_WARNING" and stamp >= self.exploit_phase_at:
+                self._reset_external_session()
+                self.enqueue_new_signal(f"🛑 {html.escape((text or '').strip()[:700])}")
+                log("EXTERNAL_END", "انتهت الجلسة؛ لا أوامر جديدة؛ متابعة الصفقات المفتوحة فقط")
+            return
+        warning = "السلام عليكم" in cleaned and ("قراءة القواعد" in cleaned or "تحذير المخاطر" in cleaned or "RISK WARNING" in cleaned.upper())
+        if warning:
+            if self.exploit_phase == "WAIT_WARNING":
+                self.exploit_phase = "WAIT_START"
+                self.exploit_phase_at = stamp
+                self.enqueue_new_signal(f"🛡️ <b>تنبيه جلسة الثغرات</b>\n{html.escape((text or '').strip()[:3500])}")
+            return
+        if self.exploit_phase == "WAIT_START":
+            if stamp >= self.exploit_phase_at and re.fullmatch(r"بسم الله(?: الرحمن الرحيم)?[.!…\s]*", cleaned):
+                self.exploit_phase = "ACTIVE"
+                self.exploit_phase_at = stamp
+                self.exploit_session_active = True
+                self.enqueue_new_signal(f"🟢 {html.escape((text or '').strip())}")
+            return
+        if self.exploit_phase != "ACTIVE" or stamp < self.exploit_phase_at:
+            return
         d = self.exploit_draft_signal
-        if d.get("base_code") and d.get("direction"):
-            real_asset = d["base_code"]
-            if "_OTC" in real_asset.upper():
-                self.exploit_draft_signal = {}
-                return
-
-            if self.open_assets and real_asset not in self.open_assets:
-                err_txt = f"⚠️ خطأ تنفيذ ثغرة: الزوج الحقيقي <code>{real_asset}</code> غير مفتوح حاليًا على المنصة."
-                self.enqueue_new_signal(err_txt)
-                await self.send_admin(err_txt)
-                self.exploit_draft_signal = {}
-                return
-
-            dur_s = int(d.get("duration_sec") or 60)
-            sig_sym_clean = self.format_signal_symbol(real_asset)
-            dir_line = "┃ 🔴 <b>PUT DOWN 📉</b>" if d["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
-            ex_card = (
-                "╭━━━[ 🛡 عبود تريدينج ]━╮\n"
-                f"┃ 🕳️ <b>ثغرة (دخول فوري • {dur_s // 60}M)</b>\n"
-                f"┃ 🏛 <code>{sig_sym_clean}</code>\n"
-                f"┃ ⏱ Expiry  M{dur_s // 60}\n"
-                f"{dir_line}\n"
-                "╰━━━━━━━━━━━━━━━╯"
-            )
-            posted_uid = self.enqueue_new_signal(ex_card)
-            self.exploit_draft_signal = {}
-            exact_candle_start = (int(self.get_server_now() // 60) * 60)
-            log("EXPLOIT_INSTANT_EXEC", f"⚡ تنفيذ فوري لثغرة {sig_sym_clean} ({d['direction'].upper()} | {dur_s // 60}M) دون تأخير!")
-            await self.open_trade(
-                real_asset,
-                d["direction"],
-                g_idx=0,
-                p_idx=0,
-                trade_minute=exact_candle_start,
-                signal_uid=posted_uid,
-                cycle_base=self.get_current_entry_base(source="EXPLOITS"),
-                trade_source="EXPLOITS",
-                duration_sec=dur_s
-            )
+        if d and (stamp - d["stamp"] > 30 or now - d["stamp"] > 35):
+            self.exploit_draft_signal = d = {}
+        if d and mid <= d["last_mid"]:
+            return
+        pair = re.fullmatch(r"([A-Z]{3})[ /]?([A-Z]{3})(?:[-_ ]?OTC[PB]?)?", cleaned.upper())
+        if pair and pair[1] in _FX_CODES and pair[2] in _FX_CODES and pair[1] != pair[2]:
+            self.exploit_draft_signal = {} if "OTC" in cleaned.upper() else {"asset": pair[1] + pair[2], "stamp": stamp, "last_mid": mid}
+            return
+        duration = re.fullmatch(r"(?:M\s*([1-9]\d?)|([1-9]\d?)\s*(?:M|MIN(?:UTE)?S?|MINUTOS?|دقائق|دقيقة))", cleaned, flags=re.I)
+        if duration:
+            if d and stamp >= d["stamp"]:
+                minutes = int(duration[1] or duration[2])
+                if 1 <= minutes <= 30:
+                    d.update(duration=minutes * 60, last_mid=mid)
+                else:
+                    self.exploit_draft_signal = {}
+            return
+        matches = [action for action, keys in self.exploit_stickers.items() if keys & (sticker_keys or set())]
+        if len(matches) != 1 or not d.get("duration") or stamp < d["stamp"]:
+            return
+        self.exploit_draft_signal = {}
+        asset, direction, sec = d["asset"], matches[0], d["duration"]
+        phase_at = self.exploit_phase_at
+        def still_valid():
+            return (self.exploit_phase == "ACTIVE" and self.exploit_phase_at == phase_at and time.time() - stamp <= 8
+                    and (not self.open_assets or asset in self.open_assets))
+        uid = self.enqueue_new_signal(f"🕳️ <b>إشارة الثغرات</b> | <code>{asset}</code> | M{sec // 60} | {direction.upper()}")
+        if not still_valid() or not self.is_running:
+            self.enqueue_signal_reply(uid, "⚠️ لم يُرسل الأمر: التداول متوقف أو الزوج غير متاح أو الملصق متأخر.")
+            return
+        await self.open_trade(asset, direction, 0, 0, 0, uid, trade_source="EXPLOITS", duration_sec=sec, entry_guard=still_valid)
 
     async def _refresh_service_channel_name(self, client, svc_key: str, raw_chat_id: str):
         if not client or not raw_chat_id:
@@ -7561,6 +7658,7 @@ class AboodControlBot:
                     continue
 
                 self.telethon_connected = True
+                self.exploit_telethon_client = client
                 me = await client.get_me()
                 log("TELETHON", f"✅ تم اتصال مستمع Telethon بحسابك ({getattr(me, 'first_name', 'User')}) بنجاح! يراقب @{self.sig_source_username}")
                 @client.on(events.NewMessage())
@@ -7568,7 +7666,8 @@ class AboodControlBot:
                 async def on_any_new_msg(event):
                     try:
                         txt = (event.raw_text or "").strip()
-                        if not txt:
+                        sticker = event.message.sticker
+                        if not txt and sticker is None:
                             return
                         cid = str(event.chat_id or "")
                         chat = event.chat
@@ -7582,6 +7681,11 @@ class AboodControlBot:
                         ch_title = (getattr(chat, "title", None) or getattr(chat, "username", None) or "").strip()
 
                         if event.is_channel and not event.is_group:
+                            if isinstance(event, events.NewMessage.Event) and not isinstance(event, events.MessageEdited.Event) and self._is_external_source(cid, uname):
+                                keys = {f"doc:{sticker.id}"} if sticker is not None else set()
+                                await self.process_exploit_channel_message(txt, cid, event.id, event.message.date, keys)
+                            if not txt:
+                                return
                             self._ingest_joker_post(txt, cid, uname, event.id,
                                                     posted_at=event.message.date, channel_title=ch_title)
                         target_id = self.sig_source_chat_id.strip().replace("-100", "")
@@ -7602,13 +7706,6 @@ class AboodControlBot:
                             ukey = f"ch_{clean_cid}_{event.id}"
                             await self.process_incoming_external_signal(txt, ukey)
 
-                        ex_target_id = self._normalize_chat_id_key(self.exploit_chat_id)
-                        if ex_target_id and clean_cid == ex_target_id:
-                            if ch_title and self.svc_channel_names.get("EXPLOITS") != ch_title:
-                                self.svc_channel_names["EXPLOITS"] = ch_title
-                                self._save_bot_state()
-                            await self.process_exploit_channel_message(txt)
-
                     except Exception as ev_err:
                         log("TELETHON_MSG_ERR", f"خطأ أثناء قراءة رسالة Telethon: {ev_err}")
 
@@ -7624,6 +7721,7 @@ class AboodControlBot:
                 await asyncio.sleep(5)
             finally:
                 self.telethon_connected = False
+                self.exploit_telethon_client = None
                 if client:
                     try:
                         await client.disconnect()
