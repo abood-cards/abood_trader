@@ -2,6 +2,9 @@ import asyncio
 import html
 import inspect
 import json
+import math
+import tempfile
+from collections import OrderedDict
 import os
 import re
 import statistics
@@ -51,10 +54,7 @@ SIGNAL_ENTRY_OFFSET = 0.25
 MARTINGALE_OFFSET = 0.0
 
 # جلسة الديمو الافتراضية (تُقرأ من Render Environment Variables)
-DEFAULT_AUTH_FRAME = os.getenv(
-    "PO_AUTH_FRAME",
-    '42["auth",{"session":"et97hpjdhses78itun3rk2peld","isDemo":1,"uid":142271281,"platform":2,"isFastHistory":true,"isOptimized":true}]'
-)
+DEFAULT_AUTH_FRAME = os.getenv("PO_AUTH_FRAME", "")
 
 # جلسة الحساب الحقيقي الافتراضية (أضف PO_LIVE_AUTH_FRAME في متغيرات البيئة على Render)
 DEFAULT_LIVE_AUTH_FRAME = os.getenv(
@@ -464,66 +464,45 @@ def parse_exploit_signal_step(text: str, now_utc3: datetime) -> dict | None:
     }
 
 
+_FX_CODES = frozenset("AUD CAD CHF EUR GBP JPY NZD USD AED BDT BRL CLP CNY COP DZD EGP HKD HUF IDR ILS INR IRR KES KRW MAD MXN MYR NGN NOK PEN PHP PKR PLN QAR RON RUB SAR SEK SGD THB TRY TWD UAH VND ZAR".split())
+_JOKER_PAIR = re.compile(r"(?<![A-Z0-9])([A-Z]{3})[ /]?([A-Z]{3})(?:[ _-]*OTCP?)?(?![A-Z0-9])")
+_JOKER_TIME = re.compile(r"(?<![\d:])(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(AM|PM)\b)?(?![\d:])")
+
+
+def _parse_joker_signal(text: str, now_utc3: datetime, duration: int) -> dict | None:
+    u = (text or "").upper()
+    directions = set(re.findall(r"\b(CALL|PUT)\b", u))
+    if len(directions) != 1 or re.search(r"\b(?:PROFIT|LOSS|RESULTS?|WIN\d*|DRAW)\b", u):
+        return None
+    times = list(_JOKER_TIME.finditer(u))
+    pairs = [m for m in _JOKER_PAIR.finditer(u) if m[1] in _FX_CODES and m[2] in _FX_CODES and m[1] != m[2]]
+    if len(times) != 1 or len(pairs) != 1:
+        return None
+    m = times[0]
+    hh, mm, ss = (int(m[1]), int(m[2]), int(m[3] or 0))
+    if m[4]:
+        if not 1 <= hh <= 12:
+            return None
+        hh = hh % 12 + (12 if m[4] == "PM" else 0)
+    if hh > 23 or mm > 59 or ss > 59:
+        return None
+    pair = pairs[0]
+    base = pair[1] + pair[2]
+    otc = pair[0].endswith(("OTC", "OTCP"))
+    target = now_utc3.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+    delta = (target - now_utc3).total_seconds()
+    if delta < -14 * 3600:
+        target += timedelta(days=1)
+    elif delta > 14 * 3600:
+        target -= timedelta(days=1)
+    return {"raw_pair": pair[0], "base_code": base, "po_symbol": f"{base}_otc" if otc else base,
+            "is_otc": otc, "direction": next(iter(directions)).lower(), "duration_sec": duration,
+            "duration_label": f"{duration // 60}M", "entry_time_utc3_str": target.strftime("%H:%M:%S"),
+            "entry_epoch_utc": target.timestamp()}
+
+
 def parse_jocker1m_signal(text: str, now_utc3: datetime) -> dict | None:
-    if not text:
-        return None
-    u = text.upper()
-    if "CALL" not in u and "PUT" not in u:
-        return None
-    if "PROFIT" in u or "\bLOSS\b" in u:
-        return None
-
-    direction = "call" if "CALL" in u else "put"
-
-    tm_12 = re.search(r'(?<!\d)(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)\b', u)
-    tm_24 = re.search(r'(?<!\d)(\d{1,2}):(\d{2})(?::(\d{2}))?(?!\d)', u)
-    if tm_12:
-        hh = int(tm_12.group(1))
-        mm = int(tm_12.group(2))
-        ss = int(tm_12.group(3) or "0")
-        ampm = tm_12.group(4)
-        if ampm == "PM" and hh < 12:
-            hh += 12
-        elif ampm == "AM" and hh == 12:
-            hh = 0
-    elif tm_24:
-        hh = int(tm_24.group(1))
-        mm = int(tm_24.group(2))
-        ss = int(tm_24.group(3) or "0")
-    else:
-        return None
-
-    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
-        return None
-
-    pair_m = re.search(r'\b(#?[A-Z]{2,6}/?[A-Z]{2,6}(?:[\s\-_]*OTC(?:P)?)?)\b', u)
-    raw_pair = "EURUSD-OTC"
-    if pair_m:
-        cand = pair_m.group(1).upper().strip()
-        if cand not in ("JOKER", "BOT", "PUT", "CALL", "MINUTES", "MINUTE", "DOWN", "TRADING", "VIP"):
-            raw_pair = cand
-
-    clean_p = raw_pair.replace("/", "").replace(" ", "").replace("-", "_")
-    clean_p = re.sub(r'OTC(?:P)$', 'OTC', clean_p)
-    is_otc = "OTC" in clean_p
-    base_code = re.sub(r'_?OTC$', '', clean_p) or "EURUSD"
-    po_symbol = f"{base_code}_otc" if is_otc else base_code
-
-    target_dt = now_utc3.replace(hour=hh, minute=mm, second=ss, microsecond=0)
-    if (now_utc3 - target_dt).total_seconds() > 50400:
-        target_dt += timedelta(days=1)
-
-    return {
-        "raw_pair": raw_pair,
-        "base_code": base_code,
-        "po_symbol": po_symbol,
-        "is_otc": is_otc,
-        "direction": direction,
-        "duration_sec": 60,
-        "duration_label": "1M",
-        "entry_time_utc3_str": target_dt.strftime("%H:%M:%S"),
-        "entry_epoch_utc": target_dt.timestamp()
-    }
+    return _parse_joker_signal(text, now_utc3, 60)
 
 
 def classify_jocker1m_outcome(text: str) -> str | None:
@@ -538,46 +517,7 @@ def classify_jocker1m_outcome(text: str) -> str | None:
 
 
 def parse_jocker15m_signal(text: str, now_utc3: datetime) -> dict | None:
-    if not text:
-        return None
-    upper_txt = text.upper()
-    if "CALL" not in upper_txt and "PUT" not in upper_txt:
-        return None
-    time_m = re.search(r'(?<!\d)(\d{1,2}):(\d{2})(?::(\d{2}))?(?!\d)', upper_txt)
-    if not time_m:
-        return None
-    hh = int(time_m.group(1))
-    mm = int(time_m.group(2))
-    ss = int(time_m.group(3) or "0")
-    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
-        return None
-
-    direction = "call" if "CALL" in upper_txt else "put"
-    pair_m = re.search(r'(#?[A-Z]{2,6}/?[A-Z]{2,6}(?:[\s\-_]*OTC)?)', upper_txt)
-    raw_pair = "EURUSD"
-    if pair_m:
-        cand = pair_m.group(1).upper()
-        if cand not in ("JOKER", "BOT", "PUT", "CALL", "MINUTOS", "ESSE", "PAR"):
-            raw_pair = cand
-
-    clean_p = raw_pair.replace("/", "").replace(" ", "").replace("-", "_")
-    is_otc = "OTC" in clean_p
-    base_code = re.sub(r'_?OTC$', '', clean_p) or "EURUSD"
-
-    target_dt = now_utc3.replace(hour=hh, minute=mm, second=ss, microsecond=0)
-    if (now_utc3 - target_dt).total_seconds() > 50400:
-        target_dt += timedelta(days=1)
-
-    return {
-        "raw_pair": raw_pair,
-        "base_code": base_code,
-        "is_otc": is_otc,
-        "direction": direction,
-        "duration_sec": 900,
-        "duration_label": "15M",
-        "entry_time_utc3_str": target_dt.strftime("%H:%M:%S"),
-        "entry_epoch_utc": target_dt.timestamp()
-    }
+    return _parse_joker_signal(text, now_utc3, 900)
 
 
 def parse_future_signals_batch(text: str, now_utc3: datetime) -> list[dict]:
@@ -769,9 +709,9 @@ class AboodControlBot:
         self.ui_screen = "GENERAL"
         self.svc_enabled = {
             "CHESS": True,
-                        "FUTURE": False,
+            "SIGNALS": False,
+            "FUTURE": False,
             "JOCKER15M": False,
-            "JOCKER15M_1M": False,
             "JOCKER1M_1M": False,
             "EXPLOITS": False,
         }
@@ -785,7 +725,7 @@ class AboodControlBot:
             "CHESS": 90,
                         "FUTURE": 80,
             "JOCKER15M": 80,
-            "JOCKER15M_1M": 80,
+            "JOCKER1M_1M": 80,
             "EXPLOITS": 85,
         }
         self.svc_channel_names = {
@@ -913,7 +853,7 @@ class AboodControlBot:
         self.accounts = []
         self.active_account_idx = 0
         self.config_account_idx = 0
-        self.multi_accounts_enabled = True
+        self.multi_accounts_enabled = False  # Single broker connection; no order mirroring.
         self.sub_ws_clients = {}
         self.sub_ws_auth = {}
         self.sub_ws_balances = {}
@@ -985,6 +925,10 @@ class AboodControlBot:
         self.daily_records = []
         self.total_turnover = 0.0
         self._load_bot_state()
+        self._joker_accepted = OrderedDict()
+        self._seen_order_ids = OrderedDict()
+        self._next_order_request_id = 0
+        self._connection_auth_frame = None
 
     # ==========================================
     # حفظ واستعادة الإحصائيات والحدود بشكل خفيف
@@ -1053,7 +997,7 @@ class AboodControlBot:
                     self.future_range_end_str = str(st["future_range_end_str"]).strip()
 
                 saved_engine = str(st.get("bot_engine_mode", "CHESS")).upper()
-                self.bot_engine_mode = saved_engine if saved_engine in ("CHESS", "SIGNALS", "PULSE", "FUTURE") else "CHESS"
+                self.bot_engine_mode = saved_engine if saved_engine in ("CHESS", "SIGNALS", "FUTURE") else "CHESS"
                 self.sig_base_amount = float(st.get("sig_base_amount", 10.0))
                 self.sig_mtg_steps = int(st.get("sig_mtg_steps", 2))
                 self.sig_mtg_multiplier = float(st.get("sig_mtg_multiplier", 2.0))
@@ -1477,22 +1421,18 @@ class AboodControlBot:
                 "JOCKER15M": 2.0,
                 "EXPLOITS": 2.0,
             },
-            "services": {
-                "CHESS": True,
-                    "FUTURE": True,
-                "JOCKER15M": True,
-                "EXPLOITS": True,
-            },
+            "services": {"CHESS": True, "SIGNALS": False, "FUTURE": False,
+                         "JOCKER15M": False, "JOCKER1M_1M": False, "EXPLOITS": False},
             "limits_enabled": False,
             "profit_limit": 50.0,
             "loss_limit": 50.0,
         }
 
     def _normalize_account_record(self, acc: dict) -> dict:
-        base_frame = acc.get("demo_auth_frame") or acc.get("live_auth_frame") or acc.get("auth_frame") or DEFAULT_AUTH_FRAME
+        base_frame = acc.get("demo_auth_frame") or acc.get("live_auth_frame") or acc.get("auth_frame") or ""
         parsed = parse_auth_frame(base_frame) or {}
         uid = str(acc.get("uid") or parsed.get("uid") or "000000")
-        demo_f = acc.get("demo_auth_frame") or build_auth_frame_with_mode(base_frame, True)
+        demo_f = acc.get("demo_auth_frame") or acc.get("auth_frame") or ""
         live_f = acc.get("live_auth_frame") or ""
         has_dedicated_live = bool(acc.get("has_dedicated_live", False))
         if live_f and demo_f:
@@ -1528,27 +1468,25 @@ class AboodControlBot:
         }
 
     def _apply_env_default_frames(self):
-        if not self.accounts:
-            return
-        env_demo = parse_auth_frame(DEFAULT_AUTH_FRAME)
-        env_live = parse_auth_frame(DEFAULT_LIVE_AUTH_FRAME) if DEFAULT_LIVE_AUTH_FRAME.strip() else None
-
-        target_uid = str((env_live or env_demo or {}).get("uid") or self.accounts[0]["uid"])
-        target_idx = 0
-        for idx, acc in enumerate(self.accounts):
-            if str(acc.get("uid")) == target_uid:
-                target_idx = idx
-                break
-
-        if env_demo and env_demo.get("session"):
-            self.accounts[target_idx]["demo_auth_frame"] = build_auth_frame_with_mode(DEFAULT_AUTH_FRAME, True)
-            self.accounts[target_idx]["uid"] = str(env_demo.get("uid", self.accounts[target_idx]["uid"]))
-
-        if env_live and env_live.get("session"):
-            self.accounts[target_idx]["live_auth_frame"] = build_auth_frame_with_mode(DEFAULT_LIVE_AUTH_FRAME, False)
-            self.accounts[target_idx]["has_dedicated_live"] = True
-            if not env_demo:
-                self.accounts[target_idx]["uid"] = str(env_live.get("uid", self.accounts[target_idx]["uid"]))
+        # Never write sessions for different UIDs into the same account record.
+        for frame, demo in ((DEFAULT_AUTH_FRAME, True), (DEFAULT_LIVE_AUTH_FRAME, False)):
+            p = parse_auth_frame(frame)
+            if not p or not p.get("session") or not p.get("uid"):
+                continue
+            uid = str(p["uid"])
+            acc = next((a for a in self.accounts if str(a["uid"]) == uid), None)
+            if acc is None:
+                acc = self._normalize_account_record({"uid": uid, "demo_auth_frame": "", "live_auth_frame": ""})
+                acc.update(demo_auth_frame="", live_auth_frame="", auth_frame="", has_dedicated_live=False)
+                if len(self.accounts) == 1 and self.accounts[0]["uid"] == "000000":
+                    self.accounts[0] = acc
+                else:
+                    self.accounts.append(acc)
+            if demo:
+                acc["demo_auth_frame"] = acc["auth_frame"] = build_auth_frame_with_mode(frame, True)
+            else:
+                acc["live_auth_frame"] = build_auth_frame_with_mode(frame, False)
+                acc["has_dedicated_live"] = True
 
     def _load_accounts_storage(self):
         loaded = False
@@ -1565,16 +1503,8 @@ class AboodControlBot:
                 log("ACC_WARN", f"تعذر قراءة ملف الحسابات: {e}")
 
         if not loaded or not self.accounts:
-            parsed = parse_auth_frame(DEFAULT_AUTH_FRAME) or {}
-            uid = str(parsed.get("uid", "142271281"))
             self.is_demo_mode = True
-            self.accounts = [self._normalize_account_record({
-                "name": "الحساب الافتراضي",
-                "uid": uid,
-                "demo_auth_frame": build_auth_frame_with_mode(DEFAULT_AUTH_FRAME, True),
-                "live_auth_frame": build_auth_frame_with_mode(DEFAULT_LIVE_AUTH_FRAME, False) if DEFAULT_LIVE_AUTH_FRAME.strip() else "",
-                "has_dedicated_live": bool(DEFAULT_LIVE_AUTH_FRAME.strip())
-            })]
+            self.accounts = [self._normalize_account_record({"uid": "000000", "name": "الحساب الافتراضي"})]
             self.active_account_idx = 0
 
         self._apply_env_default_frames()
@@ -1582,25 +1512,45 @@ class AboodControlBot:
         self._sync_active_auth_frame()
 
     def _save_accounts_storage(self):
+        tmp = None
         try:
-            with open(ACCOUNTS_FILE, "w", encoding="utf-8") as f:
-                json.dump({
-                    "active_idx": self.active_account_idx,
-                    "is_demo_mode": self.is_demo_mode,
-                    "accounts": self.accounts
-                }, f, ensure_ascii=False, indent=2)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                             dir=os.path.dirname(os.path.abspath(ACCOUNTS_FILE))) as f:
+                tmp = f.name
+                json.dump({"active_idx": self.active_account_idx, "is_demo_mode": self.is_demo_mode,
+                           "accounts": self.accounts}, f, ensure_ascii=False, indent=2, allow_nan=False)
+            os.replace(tmp, ACCOUNTS_FILE)
         except Exception as e:
-            log("ACC_WARN", f"تعذر حفظ ملف الحسابات: {e}")
+            log("ACC_WARN", f"تعذر حفظ الحسابات: {type(e).__name__}")
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
 
     def _sync_active_auth_frame(self):
         if not self.accounts:
+            self.auth_frame = ""
             return
         self.active_account_idx = max(0, min(self.active_account_idx, len(self.accounts) - 1))
         acc = self.accounts[self.active_account_idx]
-        if self.is_demo_mode:
-            self.auth_frame = acc.get("demo_auth_frame") or build_auth_frame_with_mode(acc["auth_frame"], True)
-        else:
-            self.auth_frame = acc.get("live_auth_frame") or build_auth_frame_with_mode(acc["auth_frame"], False)
+        field = "demo_auth_frame" if self.is_demo_mode else "live_auth_frame"
+        frame = acc.get(field) or ""
+        p = parse_auth_frame(frame)
+        valid = p and p.get("session") and str(p.get("uid", "")) == str(acc["uid"])
+        valid = valid and (self.is_demo_mode or acc.get("has_dedicated_live"))
+        self.auth_frame = build_auth_frame_with_mode(frame, self.is_demo_mode) if valid else ""
+
+    def _prepare_account_switch(self, demo: bool):
+        self.is_running = False
+        self.authenticated = False
+        self.is_demo_mode = demo
+        self.get_active_account().setdefault("cfg", self._default_acc_settings())["is_demo"] = demo
+        self.account_balance = None
+        self.limit_start_balance = None
+        self.reset_boost_state(reset_peak=True)
+        self.full_reset_to_scanning("تغيير الحساب أو وضع التداول")
+        for queue in (self.future_pending_queue, self.jocker1m_pending_queue, self.jocker_pending_queue, self.exploit_pending_queue):
+            queue.clear()
+        self._sync_active_auth_frame()
 
     def get_active_account(self) -> dict:
         if not self.accounts:
@@ -1634,7 +1584,8 @@ class AboodControlBot:
             "demo_auth_frame": demo_frame,
             "live_auth_frame": live_frame,
             "has_dedicated_live": has_live,
-            "auth_frame": demo_frame
+            "auth_frame": demo_frame,
+            "cfg": self.accounts[existing_idx].get("cfg", self._default_acc_settings()) if existing_idx is not None else self._default_acc_settings(),
         }
 
         if existing_idx is not None:
@@ -1644,10 +1595,9 @@ class AboodControlBot:
             self.accounts.append(record)
             self.active_account_idx = len(self.accounts) - 1
 
-        self.account_balance = None
-        self.limit_start_balance = None
-        self.reset_boost_state(reset_peak=True)
-        self._sync_active_auth_frame()
+        self.config_account_idx = self.active_account_idx
+        self._prepare_account_switch(True)
+        self._sync_global_from_selected_account()
         self._save_accounts_storage()
         return record
 
@@ -1658,7 +1608,12 @@ class AboodControlBot:
 
         acc = self.accounts[self.active_account_idx]
         uid = str(parsed.get("uid", acc["uid"]))
+        if acc["uid"] != "000000" and uid != str(acc["uid"]):
+            return False, "الجلسة تخص حسابًا آخر؛ أضفها كحساب مستقل."
         acc["uid"] = uid
+        self.authenticated = False
+        self.is_running = False
+        self.full_reset_to_scanning("إيقاف لتحديث جلسة الحساب")
 
         if target_is_demo:
             acc["demo_auth_frame"] = build_auth_frame_with_mode(raw_frame, True)
@@ -1762,6 +1717,12 @@ class AboodControlBot:
                 "result": "WIN" if is_win else "LOSS",
                 "step": attempt_num
             })
+        elif trade_source == "JOCKER1M_1M":
+            if today_str != self.jocker1m_stats_date:
+                self.jocker1m_stats_date = today_str
+                self.jocker1m_daily_records.clear()
+                self.jocker1m_total_turnover = 0.0
+            self.jocker1m_daily_records.append({"pair": pair_name, "result": "WIN" if is_win else "LOSS", "step": attempt_num})
         elif trade_source == "EXPLOITS":
             if today_str != self.exploit_stats_date:
                 self.exploit_stats_date = today_str
@@ -1974,6 +1935,8 @@ class AboodControlBot:
             orig = self.future_base_amount
         elif src == "JOCKER15M":
             orig = self.jocker_base_amount
+        elif src == "JOCKER1M_1M":
+            orig = self.jocker1m_base_amount
         elif src == "EXPLOITS":
             orig = self.exploit_base_amount
         else:
@@ -1985,7 +1948,7 @@ class AboodControlBot:
     def get_trade_ladder(self, custom_base: float | None = None, source: str | None = None) -> list[float]:
         src = source or self.bot_engine_mode
         active_base = custom_base if custom_base is not None else self.get_current_entry_base(source=src)
-        if src in ("SIGNALS", "PULSE", "FUTURE", "JOCKER15M", "EXPLOITS"):
+        if src in ("SIGNALS", "PULSE", "FUTURE", "JOCKER15M", "JOCKER1M_1M", "EXPLOITS"):
             if src == "SIGNALS":
                 steps_cfg, mult_cfg = self.sig_mtg_steps, self.sig_mtg_multiplier
             elif src == "PULSE":
@@ -1994,6 +1957,8 @@ class AboodControlBot:
                 steps_cfg, mult_cfg = self.future_mtg_steps, self.future_mtg_multiplier
             elif src == "JOCKER15M":
                 steps_cfg, mult_cfg = self.jocker_mtg_steps, self.jocker_mtg_multiplier
+            elif src == "JOCKER1M_1M":
+                steps_cfg, mult_cfg = self.jocker1m_mtg_steps, self.jocker1m_mtg_multiplier
             else:
                 steps_cfg, mult_cfg = self.exploit_mtg_steps, self.exploit_mtg_multiplier
             total_attempts = 1 + max(0, steps_cfg)
@@ -2037,7 +2002,7 @@ class AboodControlBot:
     def refresh_mode_state(self):
         if self.active_trades:
             self.mode = "IN_TRADE"
-        elif self.locked_candidates or self.sig_pending_queue or self.pulse_pending_signal or self.future_pending_queue:
+        elif self.locked_candidates or self.sig_pending_queue or self.pulse_pending_signal or self.future_pending_queue or self.jocker_pending_queue or self.jocker1m_pending_queue:
             self.mode = "LOCKED"
         else:
             self.mode = "SCANNING"
@@ -2052,12 +2017,14 @@ class AboodControlBot:
         self.channel_queue.put_nowait(("REPLY", signal_uid, text))
 
     async def ensure_subscribed(self, pair: str):
-        if self.ws and self.authenticated and pair not in self.subscribed_pairs:
+        ws = self.ws
+        if ws and self.authenticated and pair not in self.subscribed_pairs:
             try:
-                await self.ws.send(f'42["subfor","{pair}"]')
-                self.subscribed_pairs.add(pair)
-            except Exception:
-                pass
+                await ws.send('42' + json.dumps(["subfor", pair]))
+                if ws is self.ws and self.authenticated:
+                    self.subscribed_pairs.add(pair)
+            except Exception as exc:
+                log("SUB_WARN", type(exc).__name__)
 
     def switch_pair_keep_global(self, reason: str):
         log("MODE", f"تغيير الزوج مع استمرار التدبيل العام ({self.global_step_index + 1}/{self.global_steps}) — {reason}")
@@ -2072,7 +2039,8 @@ class AboodControlBot:
         self.sig_pending_queue.clear()
         self.pulse_pending_signal = None
         if "إيقاف" in reason or "حد" in reason:
-            self.future_pending_queue.clear()
+            for queue in (self.future_pending_queue, self.jocker1m_pending_queue, self.jocker_pending_queue, self.exploit_pending_queue):
+                queue.clear()
         self.active_trades.clear()
         self.global_step_index = 0
         self.pending_martingale_steps.clear()
@@ -2090,13 +2058,14 @@ class AboodControlBot:
 
         svc_titles = {
             "CHESS": "♟ الشطرنج",
+            "SIGNALS": "📡 الإشارات الخارجية",
             "FUTURE": "🗓️ المستقبلية",
             "JOCKER15M": "🃏 Jocker15M",
             "JOCKER1M_1M": "🃏 Jocker1M",
             "EXPLOITS": "🕳️ الثغرات",
         }
         acc = self._get_target_cfg_account()
-        acc_sv = acc.get("cfg", {}).get("services", {})
+        acc_sv = self.svc_enabled if acc is self.get_active_account() else acc.get("cfg", {}).get("services", {})
 
         mk_svc_btn = lambda code: {
             "text": f"{'🟢' if acc_sv.get(code, self.svc_enabled.get(code)) else '🔴'} {'▶ ' if self.selected_service_view == code else ''}{svc_titles[code]}",
@@ -2286,6 +2255,7 @@ class AboodControlBot:
             [accounts_btn, mode_btn],
             [mk_svc_btn("CHESS"), mk_svc_btn("FUTURE")],
             [mk_svc_btn("JOCKER15M"), mk_svc_btn("JOCKER1M_1M")],
+            [mk_svc_btn("SIGNALS")],
             [mk_svc_btn("EXPLOITS"), cur_svc_toggle],
             [p_filt_toggle_btn, p_filt_set_btn],
             *svc_specific_rows,
@@ -3402,13 +3372,14 @@ class AboodControlBot:
         }
 
     def _get_target_cfg_account(self) -> dict:
-        acc = self.get_active_account()
+        idx = self.config_account_idx if self.ui_screen in ("ACC_SETTINGS", "SERVICE") else self.active_account_idx
+        acc = self.accounts[idx] if isinstance(idx, int) and 0 <= idx < len(self.accounts) else self.get_active_account()
         acc.setdefault("cfg", self._default_acc_settings())
         return acc
 
     def _sync_global_from_selected_account(self):
-        acc = self._get_target_cfg_account()
-        cfg = acc["cfg"]
+        acc = self.get_active_account()
+        cfg = acc.setdefault("cfg", self._default_acc_settings())
         ba = cfg.get("base_amounts", {})
         ms = cfg.get("mtg_steps", {})
         mm = cfg.get("mtg_mult", {})
@@ -3421,11 +3392,20 @@ class AboodControlBot:
         self.jocker_base_amount = float(ba.get("JOCKER15M", self.jocker_base_amount))
         self.jocker_mtg_steps = int(ms.get("JOCKER15M", self.jocker_mtg_steps))
         self.jocker_mtg_multiplier = float(mm.get("JOCKER15M", self.jocker_mtg_multiplier))
+        self.jocker1m_base_amount = float(ba.get("JOCKER1M_1M", self.jocker1m_base_amount))
+        self.jocker1m_mtg_steps = int(ms.get("JOCKER1M_1M", self.jocker1m_mtg_steps))
+        self.jocker1m_mtg_multiplier = float(mm.get("JOCKER1M_1M", self.jocker1m_mtg_multiplier))
+        self.sig_base_amount = float(ba.get("SIGNALS", self.sig_base_amount))
+        self.sig_mtg_steps = int(ms.get("SIGNALS", self.sig_mtg_steps))
+        self.sig_mtg_multiplier = float(mm.get("SIGNALS", self.sig_mtg_multiplier))
         self.exploit_base_amount = float(ba.get("EXPLOITS", self.exploit_base_amount))
         self.exploit_mtg_steps = int(ms.get("EXPLOITS", self.exploit_mtg_steps))
         self.exploit_mtg_multiplier = float(mm.get("EXPLOITS", self.exploit_mtg_multiplier))
-        for k in ("CHESS", "FUTURE", "JOCKER15M", "EXPLOITS"):
-            self.svc_enabled[k] = bool(sv.get(k, self.svc_enabled.get(k, False)))
+        for k in ("CHESS", "SIGNALS", "FUTURE", "JOCKER15M", "JOCKER1M_1M", "EXPLOITS"):
+            self.svc_enabled[k] = bool(sv.get(k, False))
+        self.limits_enabled = bool(cfg.get("limits_enabled", False))
+        self.profit_limit = float(cfg.get("profit_limit", 50.0))
+        self.loss_limit = float(cfg.get("loss_limit", 50.0))
 
     def _update_selected_account_svc(self, svc_key: str, *, enabled: bool | None = None, amount: float | None = None, steps: int | None = None, mult: float | None = None):
         acc = self._get_target_cfg_account()
@@ -3451,7 +3431,7 @@ class AboodControlBot:
         amt = float(ba.get(svc_key, self.base_amount if svc_key == "CHESS" else (self.future_base_amount if svc_key == "FUTURE" else (self.jocker_base_amount if svc_key == "JOCKER15M" else self.exploit_base_amount))))
         steps = int(ms.get(svc_key, self.global_steps if svc_key == "CHESS" else (self.future_mtg_steps if svc_key == "FUTURE" else (self.jocker_mtg_steps if svc_key == "JOCKER15M" else self.exploit_mtg_steps))))
         mult = float(mm.get(svc_key, 2.0 if svc_key == "CHESS" else (self.future_mtg_multiplier if svc_key == "FUTURE" else (self.jocker_mtg_multiplier if svc_key == "JOCKER15M" else self.exploit_mtg_multiplier))))
-        on = bool(sv.get(svc_key, True))
+        on = bool(self.svc_enabled.get(svc_key, False) if acc is self.get_active_account() else sv.get(svc_key, False))
         return amt, steps, mult, on
 
     def format_dashboard_text(self) -> str:
@@ -3553,7 +3533,9 @@ class AboodControlBot:
             log("CHANNEL", f"تم نشر الرسالة في القناة بنجاح ✅ (msg_id={msg_id}, reply_to={reply_to_message_id})")
             return msg_id
         else:
-            log("CHANNEL_ERR", f"فشل النشر في القناة: {res}")
+            error_code = res.get("error_code") if isinstance(res, dict) else None
+            hint = "؛ تحقّق من معرّف القناة وصلاحية نشر البوت" if error_code in (400, 403) else ""
+            log("CHANNEL_ERR", f"تعذّر نشر الرسالة (Telegram: {error_code}){hint}")
             return None
 
     async def channel_sender_worker(self):
@@ -3620,17 +3602,14 @@ class AboodControlBot:
     async def process_incoming_external_signal(self, text: str, unique_key: str):
         if unique_key in self.sig_recent_ids:
             return
-        self.sig_recent_ids.add(unique_key)
-        if len(self.sig_recent_ids) > 200:
-            self.sig_recent_ids.clear()
 
         now_utc3 = datetime.now(tz=TZ_UTC3)
         parsed = parse_external_signal_message(text, now_utc3)
         if not parsed:
             return
 
-        if self.bot_engine_mode != "SIGNALS":
-            log("SIG_IGNORED", f"وصلت إشارة {parsed['base_code']} ({parsed['entry_time_utc3_str']}) لكن البوت حاليًا على وضع الشطرنج.")
+        if not self.svc_enabled.get("SIGNALS", False):
+            log("SIG_IGNORED", "وصلت إشارة لكن خدمة SIGNALS معطّلة.")
             return
 
         if not self.is_running:
@@ -3647,6 +3626,9 @@ class AboodControlBot:
             log("SIG_EXPIRED", f"تجاهل إشارة منتهية الوقت: {parsed['raw_pair']} ({parsed['entry_time_utc3_str']})")
             return
 
+        if len(self.sig_recent_ids) >= 200:
+            self.sig_recent_ids.clear()
+        self.sig_recent_ids.add(unique_key)
         asset_sym = self.resolve_signal_asset(parsed["base_code"], parsed["is_otc"])
         asyncio.create_task(self.ensure_subscribed(asset_sym))
 
@@ -3722,8 +3704,10 @@ class AboodControlBot:
                     if c_post:
                         post_chat = c_post.get("chat", {})
                         post_text = (c_post.get("text") or c_post.get("caption") or "").strip()
+                        if post_text:
+                            self._ingest_joker_post(post_text, post_chat.get("id"), post_chat.get("username"), c_post.get("message_id"))
                         if post_text and self._is_matching_signal_source(post_chat):
-                            ukey = f"ch_{post_chat.get('id')}_{c_post.get('message_id')}"
+                            ukey = f"ch_{self._normalize_chat_id_key(post_chat.get('id'))}_{c_post.get('message_id')}"
                             await self.process_incoming_external_signal(post_text, ukey)
                         continue
 
@@ -3733,7 +3717,7 @@ class AboodControlBot:
                         msg_id = cq["message"]["message_id"]
                         data = cq.get("data", "")
 
-                        if chat_id != str(ADMIN_CHAT_ID):
+                        if chat_id != str(ADMIN_CHAT_ID) or str(cq.get("from", {}).get("id")) != str(ADMIN_CHAT_ID):
                             asyncio.create_task(self.tg_api("answerCallbackQuery", {"callback_query_id": cq["id"]}, req_timeout=10.0, retries=1))
                             continue
 
@@ -3762,20 +3746,23 @@ class AboodControlBot:
                         elif data.startswith("ui_open_acc_settings_"):
                             idx = int(data.replace("ui_open_acc_settings_", ""))
                             if 0 <= idx < len(self.accounts):
+                                if idx != self.active_account_idx:
+                                    await self.send_admin("اختر الحساب كحساب نشط (تجريبي) أولًا قبل تعديل إعدادات خدماته.")
+                                    continue
                                 self.config_account_idx = idx
                                 self.ui_screen = "ACC_SETTINGS"
                                 self.awaiting_input = None
                         elif data.startswith("ui_open_service_"):
                             sv = data.replace("ui_open_service_", "")
                             if sv in self.svc_enabled:
+                                self.config_account_idx = self.active_account_idx
                                 self.selected_service_view = sv
-                                self.bot_engine_mode = sv
                                 self.ui_screen = "SERVICE"
                                 self.awaiting_input = None
                                 self._save_bot_state()
                         elif data.startswith("switch_engine_"):
                             target_engine = data.replace("switch_engine_", "")
-                            if target_engine in ("CHESS", "SIGNALS", "PULSE", "FUTURE") and target_engine != self.bot_engine_mode:
+                            if target_engine in ("CHESS", "SIGNALS", "FUTURE") and target_engine != self.bot_engine_mode:
                                 self.bot_engine_mode = target_engine
                                 self.awaiting_input = None
                                 self.full_reset_to_scanning(f"التبديل إلى {target_engine}")
@@ -3814,6 +3801,9 @@ class AboodControlBot:
                             continue
 
                         elif data == "menu_pulse_settings":
+                            await self.send_admin("⚠️ محرك PULSE غير مكتمل في السكريبت الأصلي؛ لم يُفعّل إرسال أوامر له.")
+                            continue
+                        elif data == "legacy_menu_pulse_settings":
                             await self.tg_api("editMessageText", {
                                 "chat_id": ADMIN_CHAT_ID,
                                 "message_id": msg_id,
@@ -3972,22 +3962,25 @@ class AboodControlBot:
                             sv = data.replace("select_svc_view_", "")
                             if sv in self.svc_enabled:
                                 self.selected_service_view = sv
-                                self.bot_engine_mode = sv
                                 self.awaiting_input = None
                                 self._save_bot_state()
                         elif data.startswith("toggle_svc_run_"):
                             sv = data.replace("toggle_svc_run_", "")
                             if sv in self.svc_enabled:
                                 acc = self._get_target_cfg_account()
-                                cur_on = bool(acc.get("cfg", {}).get("services", {}).get(sv, self.svc_enabled[sv]))
+                                cur_on = bool(self.svc_enabled[sv])
                                 new_on = not cur_on
                                 self._update_selected_account_svc(sv, enabled=new_on)
                                 if new_on:
-                                    self.is_running = True
-                                    self.bot_engine_mode = sv
                                     self.selected_service_view = sv
-                                    if self.limits_enabled and not self.active_trades:
-                                        self.capture_start_balance_on_run()
+                                    if not self.is_running:
+                                        await self.send_admin("تم تفعيل الخدمة. اضغط بدء التداول عندما يكون الحساب الصحيح متصلًا.")
+                                else:
+                                    queues = {"CHESS": self.locked_candidates, "SIGNALS": self.sig_pending_queue,
+                                              "FUTURE": self.future_pending_queue, "JOCKER15M": self.jocker_pending_queue,
+                                              "JOCKER1M_1M": self.jocker1m_pending_queue, "EXPLOITS": self.exploit_pending_queue}
+                                    if sv in queues:
+                                        queues[sv].clear()
                         elif data.startswith("toggle_svc_payout_"):
                             sv = data.replace("toggle_svc_payout_", "")
                             if sv in self.svc_payout_filter_enabled:
@@ -4135,6 +4128,9 @@ class AboodControlBot:
                             await self.send_admin("✖️ أرسل الآن <b>حجم (مضاعف) التدبيل</b> في وضع القنص السريع (مثال: <code>1</code> أو <code>2</code> أو <code>3</code>):")
                             continue
                         elif data == "cmd_start":
+                            if not self.authenticated or self._connection_auth_frame != self.auth_frame:
+                                await self.send_admin("⚠️ لم تتم مصادقة حساب التداول بعد. تحقّق من الجلسة والحساب المختار.")
+                                continue
                             self.is_running = True
                             self.ui_screen = "GENERAL"
                             self.awaiting_input = None
@@ -4382,22 +4378,17 @@ class AboodControlBot:
                                 })
                                 continue
                             else:
-                                self.is_demo_mode = True
-                                self.account_balance = None
-                                self.limit_start_balance = None
-                                self.reset_boost_state(reset_peak=True)
-                                self._sync_active_auth_frame()
+                                self._prepare_account_switch(True)
                                 self._save_accounts_storage()
                                 self.full_reset_to_scanning("التحويل إلى الحساب التجريبي")
                                 log("ACC_MODE", "تم التحويل إلى الحساب التجريبي (Demo) 🧪")
                                 if self.ws:
                                     await self.ws.close()
                         elif data == "confirm_live_mode":
-                            self.is_demo_mode = False
-                            self.account_balance = None
-                            self.limit_start_balance = None
-                            self.reset_boost_state(reset_peak=True)
-                            self._sync_active_auth_frame()
+                            if not self.get_active_account().get("has_dedicated_live"):
+                                await self.send_admin("⚠️ لا توجد جلسة حقيقية مستقلة لهذا الحساب.")
+                                continue
+                            self._prepare_account_switch(False)
                             self._save_accounts_storage()
                             self.full_reset_to_scanning("التحويل إلى الحساب الحقيقي")
                             log("ACC_MODE", "🔥 تم التحويل إلى الحساب الحقيقي (Live)")
@@ -4415,6 +4406,9 @@ class AboodControlBot:
                         elif data.startswith("cfg_acc_setup_home_"):
                             idx = int(data.replace("cfg_acc_setup_home_", ""))
                             if 0 <= idx < len(self.accounts):
+                                if idx != self.active_account_idx:
+                                    await self.send_admin("اختر الحساب كحساب نشط أولًا قبل تعديل إعدادات خدماته.")
+                                    continue
                                 self.config_account_idx = idx
                                 self.ui_screen = "GENERAL"
                                 self.awaiting_input = None
@@ -4437,7 +4431,8 @@ class AboodControlBot:
                                 self.config_account_idx = idx
                                 cfg = self.accounts[idx].setdefault("cfg", self._default_acc_settings())
                                 if idx != self.active_account_idx:
-                                    cfg["enabled"] = not bool(cfg.get("enabled", False))
+                                    cfg["enabled"] = False
+                                    await self.send_admin("ℹ️ هذه النسخة تنفذ على الحساب النشط فقط. اختر الحساب من زر التبديل.")
                                 self._save_accounts_storage()
                             await self.tg_api("editMessageText", {
                                 "chat_id": ADMIN_CHAT_ID,
@@ -4459,8 +4454,7 @@ class AboodControlBot:
                                     new_d = not cur_d
                                     cfg["is_demo"] = new_d
                                     if idx == self.active_account_idx:
-                                        self.is_demo_mode = new_d
-                                        self._sync_active_auth_frame()
+                                        self._prepare_account_switch(new_d)
                                         if self.ws:
                                             await self.ws.close()
                                     self._save_accounts_storage()
@@ -4595,12 +4589,10 @@ class AboodControlBot:
                                 idx = int(data.replace("select_acc_", ""))
                                 if 0 <= idx < len(self.accounts):
                                     self.active_account_idx = idx
-                                    self.account_balance = None
-                                    self.limit_start_balance = None
-                                    self.reset_boost_state(reset_peak=True)
-                                    self._sync_active_auth_frame()
+                                    self.config_account_idx = idx
+                                    self._prepare_account_switch(True)
+                                    self._sync_global_from_selected_account()
                                     self._save_accounts_storage()
-                                    self.full_reset_to_scanning("تغيير الحساب النشط")
                                     acc = self.get_active_account()
                                     log("ACC_SWITCH", f"تم التبديل إلى الحساب: {acc['name']} ({acc['uid']})")
                                     if self.ws:
@@ -4646,14 +4638,14 @@ class AboodControlBot:
                                     await self.send_admin("⚠️ لا يمكن حذف الحساب الوحيد المتبقي. أضف حسابًا آخر أولاً ثم احذف هذا الحساب.")
                                 elif 0 <= idx < len(self.accounts):
                                     removed = self.accounts.pop(idx)
-                                    if self.active_account_idx >= len(self.accounts):
+                                    if idx == self.active_account_idx:
                                         self.active_account_idx = 0
-                                    self.account_balance = None
-                                    self.limit_start_balance = None
-                                    self.reset_boost_state(reset_peak=True)
-                                    self._sync_active_auth_frame()
+                                        self._prepare_account_switch(True)
+                                        self._sync_global_from_selected_account()
+                                    elif idx < self.active_account_idx:
+                                        self.active_account_idx -= 1
+                                    self.config_account_idx = self.active_account_idx
                                     self._save_accounts_storage()
-                                    self.full_reset_to_scanning("حذف حساب")
                                     log("ACC_DEL", f"تم حذف الحساب: {removed['name']} ({removed['uid']})")
                                     if self.ws:
                                         await self.ws.close()
@@ -4748,14 +4740,15 @@ class AboodControlBot:
                         text = (msg.get("text") or msg.get("caption") or "").strip()
 
                         # 2) إذا وصلت رسالة من القناة المصدر أو مُوجّهة منها في الخاص
-                        fwd_chat = msg.get("forward_from_chat")
-                        if self._is_matching_signal_source(msg.get("chat")) or self._is_matching_signal_source(fwd_chat):
-                            if text:
-                                ukey = f"msg_{chat_id}_{msg.get('message_id')}"
-                                await self.process_incoming_external_signal(text, ukey)
+                        if chat_id != str(ADMIN_CHAT_ID) or str(msg.get("from", {}).get("id")) != str(ADMIN_CHAT_ID):
                             continue
-
-                        if chat_id != str(ADMIN_CHAT_ID):
+                        fwd_origin = msg.get("forward_origin") or {}
+                        fwd_chat = msg.get("forward_from_chat") or (fwd_origin.get("chat") if fwd_origin.get("type") == "channel" else None)
+                        if self._is_matching_signal_source(fwd_chat) and self.awaiting_input != "SIG_SOURCE_CHAT":
+                            origin_id = fwd_origin.get("message_id") or msg.get("forward_from_message_id")
+                            if text and origin_id is not None:
+                                ukey = f"ch_{self._normalize_chat_id_key(fwd_chat.get('id'))}_{origin_id}"
+                                await self.process_incoming_external_signal(text, ukey)
                             continue
 
                         if fwd_chat and fwd_chat.get("type") == "channel":
@@ -4955,6 +4948,7 @@ class AboodControlBot:
                             except ValueError:
                                 pass
                         elif self.awaiting_input == "JOCKER1M_CHAT_ID":
+                            self.jocker1m_pending_queue.clear()
                             self.jocker1m_chat_id = text.strip()
                             self._save_bot_state()
                             self.awaiting_input = None
@@ -5274,6 +5268,7 @@ class AboodControlBot:
                             except ValueError:
                                 pass
                         elif self.awaiting_input == "JOCKER_CHAT_ID":
+                            self.jocker_pending_queue.clear()
                             self.jocker_chat_id = text.strip()
                             self._save_bot_state()
                             self.awaiting_input = None
@@ -6016,8 +6011,14 @@ class AboodControlBot:
         trade_source: str = "CHESS",
         duration_sec: int = TRADE_DURATION
     ):
-        if not self.ws or not self.authenticated or not self.is_running:
-            return
+        ws = self.ws
+        if not ws or not self.authenticated or not self.is_running or self._connection_auth_frame != self.auth_frame:
+            log("ORDER_SKIP", f"{trade_source} | {asset}: الاتصال أو المصادقة أو التداول غير جاهز")
+            if signal_uid is not None:
+                self.enqueue_signal_reply(signal_uid, "⚠️ لم يُرسل الأمر: الاتصال أو المصادقة أو التداول غير جاهز.")
+            return False
+        if not self.svc_enabled.get(trade_source, False) or direction not in ("put", "call") or duration_sec <= 0:
+            return False
 
         if self.check_and_enforce_limits():
             return
@@ -6032,6 +6033,9 @@ class AboodControlBot:
             g_idx = g_idx % len(ladder)
 
         amount = ladder[g_idx]
+        if not math.isfinite(amount) or amount <= 0:
+            log("ORDER_SKIP", f"{trade_source}: مبلغ غير صالح")
+            return False
 
         # حماية حد الخسارة قبل التنفيذ
         rem_loss = self.get_remaining_loss_allowance()
@@ -6046,10 +6050,16 @@ class AboodControlBot:
             ))
             return
 
-        req_id = int(time.time() * 1000) + self.trade_seq
+        req_id = max(int(time.time() * 1000), self._next_order_request_id + 1)
+        self._next_order_request_id = req_id
         is_demo_flag = 1 if self.is_demo_mode else 0
 
         await self.ensure_subscribed(asset)
+        if ws is not self.ws or not self.is_running or not self.authenticated or self._connection_auth_frame != self.auth_frame:
+            log("ORDER_SKIP", f"{trade_source} | {asset}: تغيّر الاتصال أو الحساب أثناء الاشتراك")
+            return False
+        if self.check_and_enforce_limits() or not self.svc_enabled.get(trade_source, False):
+            return False
 
         self.trade_seq += 1
         entry_price = self.latest_prices.get(asset)
@@ -6075,15 +6085,11 @@ class AboodControlBot:
                 f"╰━━━━━━━━━━━━━━━╯"
             )
             signal_uid = self.enqueue_new_signal(cont_msg)
-        elif p_idx == 0 and not is_draw_retry and trade_source not in ("PULSE", "FUTURE", "JOCKER15M", "JOCKER1M_1M"):
-            confirm_msg = (
-                f"🚀 <b>تم تأكيد الدخول في الصفقة ✅</b>\n"
-                f"🏛 <code>{sig_sym}</code> | {dir_text}"
-            )
-            self.enqueue_signal_reply(signal_uid, confirm_msg)
-
         trade_obj = {
             "trade_id": self.trade_seq,
+            "request_id": req_id,
+            "order_confirmed": False,
+            "initial_order": p_idx == 0 and not is_draw_retry,
             "asset": asset,
             "direction": direction,
             "g_idx": g_idx,
@@ -6102,21 +6108,6 @@ class AboodControlBot:
         self.active_trades.append(trade_obj)
         self.refresh_mode_state()
 
-        if trade_source == "SIGNALS":
-            self.sig_total_turnover += amount
-        elif trade_source == "PULSE":
-            self.pulse_total_turnover += amount
-        elif trade_source == "FUTURE":
-            self.future_total_turnover += amount
-        elif trade_source == "JOCKER15M":
-            self.jocker_total_turnover += amount
-        elif trade_source == "EXPLOITS":
-            self.exploit_total_turnover += amount
-        else:
-            self.total_turnover += amount
-        self.current_cycle_spent += amount
-        self._save_bot_state()
-
         order_payload = {
             "asset": asset,
             "amount": amount,
@@ -6127,17 +6118,29 @@ class AboodControlBot:
             "time": int(duration_sec)
         }
 
-        await self.ws.send(f'42["openOrder",{json.dumps(order_payload)}]')
+        try:
+            await ws.send(f'42["openOrder",{json.dumps(order_payload, allow_nan=False)}]')
+        except Exception as exc:
+            if trade_obj in self.active_trades:
+                self.active_trades.remove(trade_obj)
+            self.refresh_mode_state()
+            log("ORDER_SEND_UNKNOWN", f"{trade_source} | {asset} | {req_id} | {type(exc).__name__}")
+            self.enqueue_signal_reply(signal_uid, "⚠️ تعذّر التحقق من إرسال الأمر. راجع سجل المنصة؛ لن يُعاد الإرسال تلقائيًا.")
+            return False
+        log("ORDER_SENT", f"{trade_source} | {asset} | الطلب {req_id} بانتظار تأكيد المنصة")
+        return True
 
-        mode_tag = "DEMO" if self.is_demo_mode else "LIVE"
-        src_tag = "SIGNALS" if trade_source == "SIGNALS" else "CHESS"
-        tag_note = " (إعادة بعد تعادل ⚖️)" if is_draw_retry else (" (مواصلة النموذج 🔄)" if is_cont_entry else "")
-        log(
-            "TRADE_EXEC",
-            f"⚡ تنفيذ [{src_tag}|{mode_tag}]{tag_note} | {sig_sym} | {dir_text} | المبلغ: ${amount} | "
-            f"سعر الفتح: {entry_price} | [محاولة {g_idx + 1}/{len(ladder)}]"
-        )
-
+    def _match_pending_order(self, data):
+        pending = [t for t in self.active_trades if not t.get("order_confirmed")]
+        req = data.get("requestId", data.get("request_id"))
+        asset = data.get("asset")
+        if req is not None:
+            candidates = [t for t in pending if str(t.get("request_id")) == str(req) and (not asset or t["asset"] == asset)]
+        elif asset:
+            candidates = [t for t in pending if t["asset"] == asset]
+        else:
+            return None
+        return candidates[0] if len(candidates) == 1 else None
 
     def evaluate_trade_result(self, trade: dict) -> str:
         asset = trade["asset"]
@@ -6162,7 +6165,7 @@ class AboodControlBot:
             else:
                 return "WIN" if candle["close"] > candle["open"] else "LOSS"
 
-        return "LOSS"
+        return "UNKNOWN"
 
     def _handle_service_win_goal_step(self, svc_code: str, is_win: bool):
         if svc_code == "FUTURE":
@@ -6216,6 +6219,24 @@ class AboodControlBot:
                 f"📉 العدد المتبقي الآن لتحقيق الهدف: <b>{cur_rem}</b> صفقات رابحة."
             ))
 
+    async def supervise_precision_entry(self):
+        while True:
+            try:
+                await self.precision_entry_watcher()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.is_running = False
+                self.full_reset_to_scanning("إيقاف احترازي بسبب خطأ في محرك الدخول")
+                self.jocker1m_pending_queue.clear()
+                self.jocker_pending_queue.clear()
+                log("ENTRY_FATAL", f"{type(exc).__name__}؛ أُوقف التداول للمراجعة")
+                try:
+                    await self.send_admin("🛑 توقفت حلقة الدخول بسبب خطأ داخلي. راجع سجل المنصة قبل إعادة بدء التداول.")
+                except Exception:
+                    pass
+                await asyncio.sleep(1)
+
     async def precision_entry_watcher(self):
         while True:
             if not self.is_running or (not self.locked_candidates and not self.active_trades and not self.sig_pending_queue and not self.pulse_pending_signal and not self.future_pending_queue and not self.jocker1m_pending_queue and not self.jocker_pending_queue and not self.exploit_pending_queue):
@@ -6232,24 +6253,22 @@ class AboodControlBot:
             deadlines = []
             if self.active_trades:
                 deadlines.append(min((t["close_ts"] - self.entry_lead_seconds) - server_now for t in self.active_trades))
-            if self.locked_candidates:
+            if self.locked_candidates and self.svc_enabled.get("CHESS", False):
                 earliest_minute = min(c["target_minute"] for c in self.locked_candidates)
                 deadlines.append((earliest_minute + 60.0 + SERVER_CLOCK_OFFSET - self.entry_lead_seconds) - server_now)
-            if self.sig_pending_queue:
+            if self.sig_pending_queue and self.svc_enabled.get("SIGNALS", False):
                 earliest_sig = min(s["entry_epoch_utc"] + SIGNAL_ENTRY_OFFSET for s in self.sig_pending_queue)
                 deadlines.append(earliest_sig - now_utc)
-            if self.pulse_pending_signal:
-                deadlines.append((self.pulse_pending_signal.get("target_entry_epoch", self.pulse_pending_signal["target_entry_srv"]) + self.pulse_entry_extra_delay) - now_utc)
-            if self.future_pending_queue:
+            if self.future_pending_queue and self.svc_enabled.get("FUTURE", False):
                 earliest_fut = min(f["entry_epoch_utc"] + self.future_entry_delay for f in self.future_pending_queue)
                 deadlines.append(earliest_fut - now_utc)
-            if self.jocker1m_pending_queue:
-                earliest_joc = min(j["entry_epoch_utc"] + self.jocker_entry_delay for j in self.jocker_pending_queue)
-                deadlines.append(earliest_joc - now_utc)
-            if self.exploit_pending_queue:
-                earliest_ex = min(ex["entry_epoch_utc"] + self.exploit_entry_delay for ex in self.exploit_pending_queue)
-                deadlines.append(earliest_ex - now_utc)
-
+            if self.jocker1m_pending_queue and self.svc_enabled.get("JOCKER1M_1M"):
+                deadlines.append(min(j["entry_epoch_utc"] for j in self.jocker1m_pending_queue) + self.jocker1m_entry_delay - now_utc)
+            if self.jocker_pending_queue and self.svc_enabled.get("JOCKER15M"):
+                deadlines.append(min(j["entry_epoch_utc"] for j in self.jocker_pending_queue) + self.jocker_entry_delay - now_utc)
+            if not deadlines:
+                await asyncio.sleep(0.02)
+                continue
             min_remaining = min(deadlines)
             if min_remaining > 1.5:
                 await asyncio.sleep(0.02)
@@ -6282,7 +6301,14 @@ class AboodControlBot:
                     t_source = trade.get("source", "CHESS")
                     t_dur = int(trade.get("duration_sec", TRADE_DURATION))
 
+                    if not trade.get("order_confirmed") or not trade.get("price_confirmed"):
+                        log("ORDER_UNCONFIRMED", f"{t_source} | {asset}: لا تأكيد مطابق؛ لا إعادة ولا تدبيل")
+                        self.enqueue_signal_reply(sig_uid, "⚠️ تعذّر التحقق من الأمر أو سعر فتحه. راجع سجل المنصة؛ لم تُرسل تدبيلة.")
+                        continue
                     result = self.evaluate_trade_result(trade)
+                    if result == "UNKNOWN":
+                        self.enqueue_signal_reply(sig_uid, "⚠️ لا توجد بيانات كافية لتقدير النتيجة؛ لم تُرسل تدبيلة.")
+                        continue
                     attempt_num = g_idx + 1
                     sup_num = to_superscript(attempt_num)
                     curr_p = self.latest_prices.get(asset)
@@ -6304,7 +6330,7 @@ class AboodControlBot:
                         win_msg = (
                             f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
                             f"┃ 🏛 <code>{sig_sym}</code>\n"
-                            f"┃ 🏆 <b>WIN{sup_num} ✅</b>\n"
+                            f"┃ 🏆 <b>WIN{sup_num} (تقديري)</b>\n"
                             f"╰━━━━━━━━━━━━━━━╯"
                         )
                         self.enqueue_signal_reply(sig_uid, win_msg)
@@ -6368,7 +6394,7 @@ class AboodControlBot:
                         break
 
                     # معالجة خسارة وتدبيل صفقات قناة الإشارات (SIGNALS) أو القنص السريع (PULSE) أو الإشارات المستقبلية (FUTURE)
-                    if t_source in ("SIGNALS", "PULSE", "FUTURE", "JOCKER15M", "JOCKER1M_1M"):
+                    if t_source in ("SIGNALS", "PULSE", "FUTURE", "JOCKER15M", "JOCKER1M_1M", "EXPLOITS"):
                         next_g_idx = g_idx + 1
                         if next_g_idx < len(ladder) and self.is_running and self.svc_enabled.get(t_source, True):
                             mtg_start_min = (int(server_now // 60) * 60) if t_dur > 60 else next_minute
@@ -6390,7 +6416,7 @@ class AboodControlBot:
                             loss_msg = (
                                 f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
                                 f"┃ 🏛 <code>{sig_sym}</code>\n"
-                                f"┃ ❌ <b>LOSS</b>\n"
+                                f"┃ ❌ <b>LOSS (تقديري)</b>\n"
                                 f"╰━━━━━━━━━━━━━━━╯"
                             )
                             self.enqueue_signal_reply(sig_uid, loss_msg)
@@ -6420,7 +6446,7 @@ class AboodControlBot:
                         loss_msg = (
                             f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
                             f"┃ 🏛 <code>{sig_sym}</code>\n"
-                            f"┃ ❌ <b>LOSS</b>\n"
+                            f"┃ ❌ <b>LOSS (تقديري)</b>\n"
                             f"╰━━━━━━━━━━━━━━━╯"
                         )
                         self.enqueue_signal_reply(sig_uid, loss_msg)
@@ -6444,7 +6470,7 @@ class AboodControlBot:
                         loss_msg = (
                             f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
                             f"┃ 🏛 <code>{sig_sym}</code>\n"
-                            f"┃ ❌ <b>LOSS</b>\n"
+                            f"┃ ❌ <b>LOSS (تقديري)</b>\n"
                             f"╰━━━━━━━━━━━━━━━╯"
                         )
                         self.enqueue_signal_reply(sig_uid, loss_msg)
@@ -6498,11 +6524,6 @@ class AboodControlBot:
                         self.sig_pending_queue.remove(sig_item)
                     if not self.is_running or self.check_and_enforce_limits():
                         break
-                    if self.future_win_limit_enabled and self.future_win_remaining <= 0:
-                        self.svc_enabled["FUTURE"] = False
-                        self.future_pending_queue.clear()
-                        self.refresh_mode_state()
-                        break
                     if (now_utc - sig_item["entry_epoch_utc"]) > 3.0:
                         log("SIG_LATE", f"تجاهل إشارة متأخرة: {sig_item['asset']} (تأخر {now_utc - sig_item['entry_epoch_utc']:.2f}ث)")
                         continue
@@ -6530,7 +6551,12 @@ class AboodControlBot:
                         self.future_pending_queue.remove(f_item)
                     if not self.is_running or self.check_and_enforce_limits():
                         break
-                    if (now_utc - f_item["entry_epoch_utc"]) > 8.0:
+                    if self.future_win_limit_enabled and self.future_win_remaining <= 0:
+                        self.svc_enabled["FUTURE"] = False
+                        self.future_pending_queue.clear()
+                        self.refresh_mode_state()
+                        break
+                    if (time.time() - f_item["entry_epoch_utc"]) > 8.0:
                         log("FUTURE_LATE", f"تجاهل إشارة مستقبلية متأخرة: {f_item['asset']} ({f_item['entry_time_utc3_str']})")
                         continue
 
@@ -6569,12 +6595,12 @@ class AboodControlBot:
                         self.jocker1m_pending_queue.remove(j1_item)
                     if not self.is_running or self.check_and_enforce_limits():
                         break
-                    if (now_utc - j1_item["entry_epoch_utc"]) > 90.0:
+                    if (time.time() - j1_item["entry_epoch_utc"]) > 5.0:
                         log("JOCKER1M_LATE", f"تجاهل إشارة Jocker1M متأخرة: {j1_item.get('raw_pair')} ({j1_item['entry_time_utc3_str']}")
                         continue
-                    asset_1m = self.resolve_signal_asset(j1_item["base_code"], j1_item["is_otc"])
-                    if not self.ws or not self.authenticated:
-                        log("JOCKER1M_WARN", f"⚠️ تعذر تنفيذ {asset_1m}: اتصال WebSocket أو المصادقة غير جاهزة (ws={bool(self.ws)}, auth={self.authenticated})")
+                    asset_1m = j1_item["po_symbol"]
+                    if self.open_assets and asset_1m not in self.open_assets:
+                        self.enqueue_signal_reply(j1_item.get("signal_uid"), "⚠️ لم يُرسل الأمر: السوق المحدد في الإشارة غير متاح.")
                         continue
                     sig_sym_1m = self.format_signal_symbol(asset_1m)
                     dir_line_1m = "┃ 🔴 <b>PUT DOWN 📉</b>" if j1_item["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
@@ -6614,7 +6640,7 @@ class AboodControlBot:
                         self.jocker_pending_queue.remove(j_item)
                     if not self.is_running or self.check_and_enforce_limits():
                         break
-                    if (now_utc - j_item["entry_epoch_utc"]) > 10.0:
+                    if (time.time() - j_item["entry_epoch_utc"]) > 10.0:
                         log("JOCKER_LATE", f"تجاهل إشارة Jocker15M متأخرة: {j_item['entry_time_utc3_str']}")
                         continue
 
@@ -6622,13 +6648,13 @@ class AboodControlBot:
                     if "_OTC" in real_15m.upper() or j_item.get("is_otc"):
                         err_15m = f"⚠️ خطأ 15M: تم رفض الدخول في <code>{real_15m}</code> لأن خدمة 15M مخصصة للسوق الحقيقي فقط وليس OTC."
                         self.enqueue_new_signal(err_15m)
-                        await self.send_admin(err_15m)
+                        asyncio.create_task(self.send_admin(err_15m))
                         continue
 
                     if self.open_assets and real_15m not in self.open_assets:
                         err_15m = f"⚠️ خطأ 15M: السوق الحقيقي للزوج <code>{real_15m}</code> مغلق حاليًا (لن يتم الدخول في OTC)."
                         self.enqueue_new_signal(err_15m)
-                        await self.send_admin(err_15m)
+                        asyncio.create_task(self.send_admin(err_15m))
                         continue
 
                     sig_sym_clean = self.format_signal_symbol(real_15m)
@@ -6661,7 +6687,7 @@ class AboodControlBot:
             # ========================================================
             # 3) فحص الأزواج المجهّزة في قائمة الانتظار (وضع الشطرنج)
             # ========================================================
-            if self.locked_candidates and self.is_running and self.bot_engine_mode == "CHESS":
+            if self.locked_candidates and self.is_running and self.svc_enabled.get("CHESS", False):
                 if self.check_and_enforce_limits():
                     continue
 
@@ -6673,7 +6699,7 @@ class AboodControlBot:
                     future_candidates = [c for c in self.locked_candidates if c["target_minute"] > earliest_minute]
 
                     selected_to_enter = []
-                    max_to_open = min(self.max_concurrent_trades, self.max_locked_pairs)
+                    max_to_open = max(0, min(self.max_concurrent_trades - len(self.active_trades), self.max_locked_pairs))
 
                     if self.martingale_enabled and self.pending_martingale_steps:
                         planned_step = self.pending_martingale_steps[0][0]
@@ -6825,6 +6851,7 @@ class AboodControlBot:
                                 self.switch_pair_keep_global("لم تستوفِ أي من الأزواج الممسوكة الشرط")
 
             self.refresh_mode_state()
+            await asyncio.sleep(0.001)
 
     def _notify_boost_activated(self):
         cur_b = self.get_current_entry_base()
@@ -6996,7 +7023,13 @@ class AboodControlBot:
                 )
 
     async def handle_payload(self, event_name: str, data):
+        if event_name in ("failauth", "errorauth", "unauthorized"):
+            self.authenticated = False
+            log("AUTH_REJECT", "رفضت المنصة الجلسة؛ تحقّق من صلاحيتها ومن الحساب المختار.")
+            return
         if event_name == "successauth":
+            if not self.auth_frame or self._connection_auth_frame != self.auth_frame:
+                return
             self.authenticated = True
             acc = self.get_active_account()
             mode_label = "التجريبي (Demo)" if self.is_demo_mode else "الحقيقي (Live)"
@@ -7017,45 +7050,48 @@ class AboodControlBot:
             return
 
         if event_name == "successopenOrder" and isinstance(data, dict):
-            order_asset = data.get("asset")
-            open_p = data.get("openPrice")
-            if open_p is not None:
-                matched = False
-                for t in reversed(self.active_trades):
-                    if t["asset"] == order_asset and not t["price_confirmed"]:
-                        t["entry_price"] = float(open_p)
-                        t["price_confirmed"] = True
-                        matched = True
-                        break
-                if not matched and self.active_trades:
-                    self.active_trades[-1]["entry_price"] = float(open_p)
-
-            ret_time = data.get("time")
-            if ret_time is not None and self.active_trades:
-                last_t = self.active_trades[-1]
-                req_t = int(last_t.get("duration_sec", 60))
-                if int(ret_time) != req_t:
-                    dur_err = f"⚠️ تنبيه من المنصة على <code>{order_asset}</code>: المدة المعتمدة من المنصة <code>{int(ret_time)//60}M</code> بدلاً من <code>{req_t//60}M</code>."
-                    self.enqueue_new_signal(dur_err)
-                    asyncio.create_task(self.send_admin(dur_err))
-
-            log(
-                "ORDER_OK",
-                f"تأكيد السيرفر | {order_asset} | ID: {data.get('id')} | المبلغ: ${data.get('amount')} | "
-                f"سعر الفتح الفعلي: {open_p}"
-            )
+            order_id = data.get("id")
+            order_key = str(order_id) if order_id is not None else None
+            if order_key is not None and order_key in self._seen_order_ids:
+                return
+            trade = self._match_pending_order(data)
+            if trade is None:
+                log("ORDER_UNMATCHED", "وصل تأكيد لم يطابق طلبًا واحدًا؛ لم تُعدَّل الصفقات")
+                return
+            if order_key is not None:
+                self._seen_order_ids[order_key] = None
+                if len(self._seen_order_ids) > 2048:
+                    self._seen_order_ids.popitem(last=False)
+            trade["order_confirmed"] = True
+            try:
+                price = float(data.get("openPrice"))
+                if math.isfinite(price) and price > 0:
+                    trade.update(entry_price=price, price_confirmed=True)
+            except (TypeError, ValueError):
+                pass
+            source, amount = trade["source"], trade["amount"]
+            totals = {"SIGNALS": "sig_total_turnover", "PULSE": "pulse_total_turnover", "FUTURE": "future_total_turnover",
+                      "JOCKER15M": "jocker_total_turnover", "JOCKER1M_1M": "jocker1m_total_turnover", "EXPLOITS": "exploit_total_turnover"}
+            attr = totals.get(source, "total_turnover")
+            setattr(self, attr, getattr(self, attr, 0.0) + amount)
+            self.current_cycle_spent += amount
+            self._save_bot_state()
+            if trade["initial_order"]:
+                self.enqueue_signal_reply(trade["signal_uid"], f"✅ <b>المنصة أكّدت الدخول</b> | <code>{html.escape(trade['asset'])}</code>")
+            log("ORDER_OK", f"{source} | {trade['asset']} | الطلب {trade['request_id']}")
             return
 
         if event_name in ("errorOrder", "failopenOrder", "openOrderError") and isinstance(data, dict):
-            err_msg = str(data.get("message") or data.get("error") or data)
-            err_sym = str(data.get("asset") or "")
-            platform_err_card = (
-                "❌ <b>خطأ صادر من المنصة أثناء التنفيذ</b>\n"
-                f"🏛 <b>الزوج:</b> <code>{html.escape(err_sym)}</code>\n"
-                f"📌 <b>السبب:</b> <code>{html.escape(err_msg[:250])}</code>"
-            )
-            self.enqueue_new_signal(platform_err_card)
-            asyncio.create_task(self.send_admin(platform_err_card))
+            trade = self._match_pending_order(data)
+            if trade is not None:
+                self.active_trades.remove(trade)
+                self.refresh_mode_state()
+            symbol = trade["asset"] if trade else str(data.get("asset") or "")
+            code = str(data.get("code") or "")
+            safe_code = code if re.fullmatch(r"[A-Za-z0-9_-]{1,32}", code) else "—"
+            card = f"❌ <b>رفضت المنصة أمرًا</b> | <code>{html.escape(symbol)}</code> | رمز: <code>{safe_code}</code>"
+            self.enqueue_signal_reply(trade["signal_uid"] if trade else None, card)
+            asyncio.create_task(self.send_admin(card))
             return
 
         if event_name == "updateStream":
@@ -7066,7 +7102,7 @@ class AboodControlBot:
                     if isinstance(item, list) and len(item) >= 3:
                         asset, ts, price = str(item[0]), item[1], float(item[2])
                         self.update_candle_from_tick(asset, ts, price)
-                        if self.bot_engine_mode == "CHESS":
+                        if self.svc_enabled.get("CHESS", False):
                             if self.fast_mode or self.mode == "SCANNING" or asset in locked_assets or asset in active_assets:
                                 await self.process_market_logic(asset, force_print=False)
             return
@@ -7113,14 +7149,14 @@ class AboodControlBot:
                 await asyncio.sleep(1)
                 continue
 
-            if self.selected_service_view == "JOCKER1M_1M" or self.svc_enabled.get("JOCKER1M_1M", False):
+            if self.svc_enabled.get("JOCKER1M_1M", False):
                 j1_pairs = list(dict.fromkeys([j.get("po_symbol") or self.resolve_signal_asset(j["base_code"], j["is_otc"]) for j in self.jocker1m_pending_queue] + [t["asset"] for t in self.active_trades if t.get("source") == "JOCKER1M_1M"]))
                 for jp in j1_pairs:
                     if jp:
                         await self.ensure_subscribed(jp)
 
             # في وضع الإشارات المستقبلية (FUTURE): الاشتراك المسبق في العملات القادمة خلال 3 دقائق والنشطة
-            if self.selected_service_view == "FUTURE":
+            if self.bot_engine_mode == "FUTURE" and not self.svc_enabled.get("CHESS", False):
                 now_ep = time.time()
                 upcoming_assets = [
                     f["po_symbol"] for f in self.future_pending_queue
@@ -7141,7 +7177,7 @@ class AboodControlBot:
                 continue
 
             # في وضع قناة الإشارات (SIGNALS): نكتفي بالاشتراك في العملات المجدولة والنشطة
-            if self.selected_service_view == "SIGNALS":
+            if self.bot_engine_mode == "SIGNALS" and not self.svc_enabled.get("CHESS", False):
                 target_pairs = list(dict.fromkeys(
                     [s["asset"] for s in self.sig_pending_queue] + [t["asset"] for t in self.active_trades]
                 ))
@@ -7250,12 +7286,55 @@ class AboodControlBot:
 
     @staticmethod
     def _normalize_chat_id_key(raw_cid: str) -> str:
-        s = (raw_cid or "").strip()
+        s = str(raw_cid or "").strip()
         if s.startswith("-100"):
             return s[4:]
         if s.startswith("-"):
             return s[1:]
         return s
+
+    def _ingest_joker_post(self, text, chat_id, username, message_id):
+        cid = self._normalize_chat_id_key(chat_id)
+        user = str(username or "").strip().lstrip("@").casefold()
+        for source, target, pending, parser, max_late in (
+            ("JOCKER1M_1M", self.jocker1m_chat_id, self.jocker1m_pending_queue, parse_jocker1m_signal, 5),
+            ("JOCKER15M", self.jocker_chat_id, self.jocker_pending_queue, parse_jocker15m_signal, 5),
+        ):
+            target = str(target or "").strip()
+            if not target or not self.svc_enabled.get(source, False):
+                continue
+            if target.lstrip("-").isdigit():
+                matched = cid == self._normalize_chat_id_key(target)
+            else:
+                matched = bool(user) and user == target.lstrip("@").casefold()
+            if not matched or message_id is None:
+                continue
+            key = (source, cid, message_id)
+            if key in self._joker_accepted:
+                continue
+            now = datetime.now(tz=TZ_UTC3)
+            item = parser(text, now)
+            if not item:
+                log("JOKER_PARSE_SKIP", f"{source} | رسالة {message_id}: لا يوجد زوج ووقت واتجاه واضح")
+                continue
+            if not -max_late <= item["entry_epoch_utc"] - now.timestamp() <= 6 * 3600:
+                log("JOKER_TIME_SKIP", f"{source} | رسالة {message_id}: خارج نافذة الدخول")
+                continue
+            if source == "JOCKER15M" and item["is_otc"]:
+                log("JOKER_MARKET_SKIP", f"{source} | السوق الحقيقي فقط")
+                continue
+            self._joker_accepted[key] = None
+            if len(self._joker_accepted) > 1024:
+                self._joker_accepted.popitem(last=False)
+            card = (f"🃏 <b>Joker {item['duration_label']}</b>\n"
+                    f"🏛 <code>{html.escape(item['raw_pair'])}</code>\n"
+                    f"⏰ <code>{item['entry_time_utc3_str']}</code> [UTC+3]\n"
+                    f"🎯 {item['direction'].upper()} | Expiry {item['duration_label']}")
+            item["signal_uid"] = self.enqueue_new_signal(card)
+            if self.is_running:
+                pending.append(item)
+                pending.sort(key=lambda x: x["entry_epoch_utc"])
+            log("JOKER_QUEUED", f"{source} | تم وضع البطاقة في طابور النشر؛ التداول {'نشط' if self.is_running else 'متوقف'}")
 
     async def process_exploit_channel_message(self, text: str):
         if not text:
@@ -7415,6 +7494,7 @@ class AboodControlBot:
                 await self._refresh_service_channel_name(client, "SIGNALS", self.sig_source_chat_id or self.sig_source_username)
                 await self._refresh_service_channel_name(client, "FUTURE", self.future_channel_id)
                 await self._refresh_service_channel_name(client, "JOCKER15M", self.jocker_chat_id)
+                await self._refresh_service_channel_name(client, "JOCKER1M_1M", self.jocker1m_chat_id)
                 await self._refresh_service_channel_name(client, "EXPLOITS", self.exploit_chat_id)
 
                 # التحقق من الاشتراك في القناة العامة أو الانضمام لها تلقائياً إن أمكن
@@ -7451,7 +7531,7 @@ class AboodControlBot:
                                 self.svc_channel_names["SIGNALS"] = ch_title
                                 self._save_bot_state()
                         if is_match and self.svc_enabled.get("SIGNALS", False):
-                            ukey = f"tl_{clean_cid}_{event.id}"
+                            ukey = f"ch_{clean_cid}_{event.id}"
                             await self.process_incoming_external_signal(txt, ukey)
 
                         ex_target_id = self._normalize_chat_id_key(self.exploit_chat_id)
@@ -7461,60 +7541,7 @@ class AboodControlBot:
                                 self._save_bot_state()
                             await self.process_exploit_channel_message(txt)
 
-                        j1m_target_id = self._normalize_chat_id_key(self.jocker1m_chat_id)
-                        if j1m_target_id and clean_cid == j1m_target_id:
-                            if ch_title and self.svc_channel_names.get("JOCKER1M_1M") != ch_title:
-                                self.svc_channel_names["JOCKER1M_1M"] = ch_title
-                                self._save_bot_state()
-                        if j1m_target_id and clean_cid == j1m_target_id and self.svc_enabled.get("JOCKER1M_1M", False):
-                            j1_key = f"j1m_{clean_cid}_{event.id}"
-                            if j1_key not in self.jocker1m_recent_ids:
-                                self.jocker1m_recent_ids.add(j1_key)
-                                j1_parsed = parse_jocker1m_signal(txt, datetime.now(tz=TZ_UTC3))
-                                if j1_parsed and j1_parsed["entry_epoch_utc"] >= (time.time() - 120.0):
-                                    d_line1 = "┃ 🔴 <b>PUT DOWN 📉</b>" if j1_parsed["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
-                                    j1_card_now = (
-                                        f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
-                                        f"┃ 🃏 <b>Jocker1M (1M)</b>\n"
-                                        f"┃ 🏛 <code>{j1_parsed['raw_pair']}</code>\n"
-                                        f"┃ ⏰ Entry  <code>{j1_parsed['entry_time_utc3_str']}</code> [UTC+3]\n"
-                                        f"┃ ⏱ Expiry  M1\n"
-                                        f"{d_line1}\n"
-                                        f"╰━━━━━━━━━━━━━━━╯"
-                                    )
-                                    j1_uid = self.enqueue_new_signal(j1_card_now)
-                                    j1_parsed["signal_uid"] = j1_uid
-                                    self.jocker1m_pending_queue.append(j1_parsed)
-                                    self.jocker1m_pending_queue.sort(key=lambda x: x["entry_epoch_utc"])
-                                    self.refresh_mode_state()
-
-                        j_target_id = self._normalize_chat_id_key(self.jocker_chat_id)
-                        if j_target_id and clean_cid == j_target_id:
-                            if ch_title and self.svc_channel_names.get("JOCKER15M") != ch_title:
-                                self.svc_channel_names["JOCKER15M"] = ch_title
-                                self._save_bot_state()
-                        if j_target_id and clean_cid == j_target_id and self.svc_enabled.get("JOCKER15M", False):
-                            j_key = f"joc_{clean_cid}_{event.id}"
-                            if j_key not in self.jocker_recent_ids:
-                                self.jocker_recent_ids.add(j_key)
-                                j_parsed = parse_jocker15m_signal(txt, datetime.now(tz=TZ_UTC3))
-                                if j_parsed and j_parsed["entry_epoch_utc"] >= (time.time() - 5.0):
-                                    d_line = "┃ 🔴 <b>PUT DOWN 📉</b>" if j_parsed["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
-                                    j_card_now = (
-                                        f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
-                                        f"┃ 🃏 <b>Jocker15M (15M)</b>\n"
-                                        f"┃ 🏛 <code>{j_parsed['raw_pair']}</code>\n"
-                                        f"┃ ⏰ Entry  <code>{j_parsed['entry_time_utc3_str']}</code> [UTC+3]\n"
-                                        f"┃ ⏱ Expiry  M15\n"
-                                        f"{d_line}\n"
-                                        f"╰━━━━━━━━━━━━━━━╯"
-                                    )
-                                    j_uid = self.enqueue_new_signal(j_card_now)
-                                    j_parsed["signal_uid"] = j_uid
-                                    self.jocker_pending_queue.append(j_parsed)
-                                    self.jocker_pending_queue.sort(key=lambda x: x["entry_epoch_utc"])
-                                    self.refresh_mode_state()
-                                    log("JOCKER_QUEUED", f"🃏 جدولة ونشر إشارة Jocker15M ({j_parsed['raw_pair']} 15M) الساعة {j_parsed['entry_time_utc3_str']}")
+                        self._ingest_joker_post(txt, cid, uname, event.id)
                     except Exception as ev_err:
                         log("TELETHON_MSG_ERR", f"خطأ أثناء قراءة رسالة Telethon: {ev_err}")
 
@@ -7614,7 +7641,7 @@ class AboodControlBot:
             asyncio.create_task(self.channel_sender_worker())
             asyncio.create_task(self.telegram_polling_loop())
             asyncio.create_task(self.telethon_channel_listener_loop())
-            asyncio.create_task(self.precision_entry_watcher())
+            asyncio.create_task(self.supervise_precision_entry())
             asyncio.create_task(self.daily_midnight_stats_scheduler())
             asyncio.create_task(self.future_three_daily_watcher_loop())
 
@@ -7625,11 +7652,23 @@ class AboodControlBot:
 
             while True:
                 self.authenticated = False
+                self._connection_auth_frame = None
+                self.pending_binary_event = None
+                if not self.auth_frame:
+                    log("AUTH_MISSING", "لا توجد جلسة صالحة للحساب والوضع المختارين.")
+                    await asyncio.sleep(10)
+                    continue
                 self.subscribed_pairs.clear()
-                if self.mode in ("LOCKED", "IN_TRADE"):
-                    self.switch_pair_keep_global("إعادة الاتصال بالسيرفر")
+                if self.active_trades:
+                    self.is_running = False
+                    self.full_reset_to_scanning("إيقاف بسبب فقدان الاتصال أثناء وجود أوامر")
+                    asyncio.create_task(self.send_admin("⚠️ انقطع الاتصال أثناء وجود أوامر. راجع سجل المنصة قبل إعادة تشغيل التداول."))
+                else:
+                    self.locked_candidates.clear()
+                    self.refresh_mode_state()
 
                 ws_url = self.get_ws_url()
+                hb_task = scan_task = None
                 try:
                     log("WS", f"جاري الاتصال بسيرفر السوق: {ws_url}")
                     connect_kwargs = {
@@ -7648,7 +7687,11 @@ class AboodControlBot:
                                 if raw_msg.startswith("0"):
                                     await ws.send("40")
                                 elif raw_msg.startswith("40"):
-                                    await ws.send(self.auth_frame)
+                                    self._connection_auth_frame = self.auth_frame
+                                    if not self._connection_auth_frame:
+                                        await ws.close()
+                                        break
+                                    await ws.send(self._connection_auth_frame)
                                 elif raw_msg == "2":
                                     await ws.send("3")
                                 elif raw_msg.startswith("42"):
@@ -7656,8 +7699,8 @@ class AboodControlBot:
                                         parsed = json.loads(raw_msg[2:])
                                         if isinstance(parsed, list) and len(parsed) >= 2:
                                             await self.handle_payload(parsed[0], parsed[1])
-                                    except Exception:
-                                        pass
+                                    except Exception as exc:
+                                        log("WS_PAYLOAD_ERR", type(exc).__name__)
                                 elif raw_msg.startswith("451-"):
                                     try:
                                         header = json.loads(raw_msg[4:])
@@ -7677,17 +7720,21 @@ class AboodControlBot:
                                             json_start = min(indices)
                                             data = json.loads(text_data[json_start:])
                                             await self.handle_payload(event_name, data)
-                                    except Exception:
-                                        pass
+                                    except Exception as exc:
+                                        log("WS_PAYLOAD_ERR", type(exc).__name__)
 
-                        hb_task.cancel()
-                        scan_task.cancel()
-                        self.ws = None
                         log("WS_CLOSE", f"أغلق السيرفر الاتصال (Code: {ws.close_code})")
-
                 except Exception as e:
+                    log("WS_ERROR", f"انقطع الاتصال ({type(e).__name__}) — إعادة الاتصال...")
+                finally:
                     self.ws = None
-                    log("ERROR", f"انقطع الاتصال ({e}) — إعادة الاتصال الفورية خلال ثانية...")
+                    self.authenticated = False
+                    self._connection_auth_frame = None
+                    tasks = [t for t in (hb_task, scan_task) if t is not None]
+                    for task in tasks:
+                        task.cancel()
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
 
                 await asyncio.sleep(1.5)
 
