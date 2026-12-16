@@ -516,85 +516,77 @@ def classify_jocker1m_outcome(text: str) -> str | None:
     return None
 
 
-_JOKER15_STATS = re.compile(r"^\s*WIN\s*:\s*\d+\s*\|\s*LOSS\s*:\s*\d+(?:\s*\(\d+(?:[.,]\d+)?%\))?\s*$", re.I)
-_JOKER15_PAIR_STATS = re.compile(r"^\s*ESSE\s+PAR\s*:\s*\d+\s*[X×]\s*\d+(?:\s*\(\d+(?:[.,]\d+)?%\))?\s*$", re.I)
-_JOKER15_RESULT = re.compile(r"^\s*(?:(?:LOSS|WIN|PROFIT|DRAW|RESULTS?)\b|[✅✔❌✖]\ufe0f?\s*(?:\d+\s*G\b|→))", re.I)
-_JOKER15_MINUTES = re.compile(r"(?<![\w:])(?:M\s*(\d{1,3})\b|(\d{1,3})\s*(?:MINUTOS?|MINUTES?|MINS?|M)\b)", re.I)
+# Trim leading symbols such as 📊/🟢/🕠 without stripping letters or numbers.
+_CARD_ICONS = re.compile(r"^[^\w#]+", re.UNICODE)
+_JOKER15_HEAD = re.compile(r"[《》«»‹›\[\]()\s]*JOKER\s+15\s*M[《》«»‹›\[\]()\s]*", re.I)
+_CARD_PAIR = re.compile(r"#?([A-Z]{3})[ /]?([A-Z]{3})(?:[ _-]*?(OTCP?))?", re.I)
+_CARD_DURATION = re.compile(r"(?:M\s*(\d{1,2})|(\d{1,2})\s*(?:MINUTOS?|MINUTES?|MINS?|M))", re.I)
+_CARD_DIRECTION = re.compile(r"(CALL|PUT)(?:\s+(UP|DOWN))?\s*[^\w]*", re.I)
+_FUTURE_INLINE = re.compile(
+    r"^\s*[^\w#]*?(#?[A-Z]{3}[ /]?[A-Z]{3}(?:[ _-]*OTCP?)?)\s+"
+    r"(\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM)\b)?)\s+"
+    r"((?:\d{1,2}\s*(?:MINUTOS?|MINUTES?|MINS?|M)|M\s*\d{1,2}))"
+    r"(?:[ \t]+|[ \t]*\n[ \t]*)[^\w\n]*(CALL|PUT)(?:[ \t]+(UP|DOWN))?\s*[^\w\n]*$", re.I | re.M)
+
+
+def _signal_from_fields(pair, clock, duration, direction, day_ref):
+    p = _CARD_PAIR.fullmatch(pair.upper())
+    t = _JOKER_TIME.fullmatch(clock.upper())
+    d = _CARD_DURATION.fullmatch(duration.upper())
+    side = _CARD_DIRECTION.fullmatch(direction.upper())
+    if not (p and t and d and side) or p[1] not in _FX_CODES or p[2] not in _FX_CODES or p[1] == p[2]:
+        return None
+    minutes = int(d[1] or d[2])
+    if not 1 <= minutes <= 60 or (side[2] and side[2] != {'CALL': 'UP', 'PUT': 'DOWN'}[side[1]]):
+        return None
+    hh, mm, ss = int(t[1]), int(t[2]), int(t[3] or 0)
+    if t[4]:
+        if not 1 <= hh <= 12:
+            return None
+        hh = hh % 12 + (12 if t[4] == 'PM' else 0)
+    if not (hh <= 23 and mm <= 59 and ss <= 59):
+        return None
+    target = day_ref.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+    base, otc = p[1] + p[2], bool(p[3])
+    return {'raw_pair': pair, 'base_code': base, 'po_symbol': base + ('_otc' if otc else ''),
+            'is_otc': otc, 'direction': side[1].lower(), 'duration_sec': minutes * 60,
+            'duration_label': f'{minutes}M', 'entry_time_utc3_str': target.strftime('%H:%M:%S'),
+            'entry_epoch_utc': target.timestamp()}
+
+
+def _card_lines(text):
+    return [line.strip() for line in (text or '').splitlines() if line.strip()]
+
+
+def _card_field(line):
+    return _CARD_ICONS.sub('', line).strip()
 
 
 def parse_jocker15m_signal(text: str, now_utc3: datetime) -> dict | None:
-    # The feed appends statistics to entry posts, and posts settlement separately.
-    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
-    lines = [line for line in lines if not (_JOKER15_STATS.fullmatch(line) or _JOKER15_PAIR_STATS.fullmatch(line))]
-    if any(_JOKER15_RESULT.match(line) for line in lines):
+    lines = _card_lines(text)
+    if len(lines) < 5 or not _JOKER15_HEAD.fullmatch(lines[0]):
         return None
-    body = "\n".join(lines)
-    durations = {int(m[1] or m[2]) for m in _JOKER15_MINUTES.finditer(body)}
-    if durations and durations != {15}:
-        return None
-    return _parse_joker_signal(body, now_utc3, 900)
+    pair, direction, clock, duration = map(_card_field, lines[1:5])
+    item = _signal_from_fields(pair, clock, duration, direction, now_utc3)
+    return item if item and item['duration_sec'] == 900 else None
 
 
 def parse_future_signals_batch(text: str, now_utc3: datetime) -> list[dict]:
-    """
-    يحلل رسائل الإشارات المستقبلية المجمعة (1M و 15M وغيرها) بتوقيت المنصة +3:
-    مثال:
-    EURUSD 14:01 1M
-    CALL ⬆️
-    أو:
-    EURGBP-OTC 13:09 1M
-    PUT ⬇️
-    أو:
-    USDJPY 15:00 15M
-    PUT ⬇️
-    """
+    """Accept compact lists and multiline cards; never roll a past time into tomorrow."""
     if not text:
         return []
-
+    lines = _card_lines(text)
     results = []
-    pattern = re.compile(
-        r'(#?[A-Z]{2,6}/?[A-Z]{2,6}(?:[\s\-_]*OTC)?)\s+'
-        r'(\d{1,2}):(\d{2})(?::(\d{2}))?\s+'
-        r'(?:(\d{1,2})\s*M|M\s*(\d{1,2}))\s*'
-        r'[^A-Za-z0-9]*(CALL|PUT)',
-        re.IGNORECASE
-    )
-
-    for m in pattern.finditer(text):
-        raw_pair = m.group(1).upper().strip()
-        hh = int(m.group(2))
-        mm = int(m.group(3))
-        ss = int(m.group(4) or "0")
-        dur_mins = int(m.group(5) or m.group(6) or "1")
-        direction = m.group(7).lower()
-
-        if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
-            continue
-        if dur_mins <= 0 or dur_mins > 60:
-            dur_mins = 1
-
-        clean_pair = raw_pair.replace("/", "").replace(" ", "").replace("-", "_")
-        is_otc = "OTC" in clean_pair
-        base_code = re.sub(r'_?OTC$', '', clean_pair)
-        po_symbol = f"{base_code}_otc" if is_otc else base_code
-
-        target_dt = now_utc3.replace(hour=hh, minute=mm, second=ss, microsecond=0)
-        if (now_utc3 - target_dt).total_seconds() > 43200:
-            target_dt += timedelta(days=1)
-
-        entry_epoch_utc = target_dt.timestamp()
-        results.append({
-            "raw_pair": raw_pair,
-            "base_code": base_code,
-            "po_symbol": po_symbol,
-            "is_otc": is_otc,
-            "direction": direction,
-            "duration_sec": dur_mins * 60,
-            "duration_label": f"{dur_mins}M",
-            "entry_time_utc3_str": target_dt.strftime("%H:%M:%S"),
-            "entry_epoch_utc": entry_epoch_utc
-        })
-
+    for i in range(len(lines) - 3):
+        pair, clock, duration, direction = map(_card_field, lines[i:i + 4])
+        item = _signal_from_fields(pair, clock, duration, direction, now_utc3)
+        if item:
+            results.append(item)
+    for m in _FUTURE_INLINE.finditer(text):
+        side = m[4] + (' ' + m[5] if m[5] else '')
+        item = _signal_from_fields(m[1], m[2], m[3], side, now_utc3)
+        if item:
+            results.append(item)
     return results
 
 
@@ -940,6 +932,11 @@ class AboodControlBot:
         self.daily_records = []
         self.total_turnover = 0.0
         self._load_bot_state()
+        # Deployment settings take precedence over stale saved source IDs.
+        self.future_channel_id = os.getenv("FUTURE_CHANNEL_ID", "").strip() or self.future_channel_id
+        self.jocker_chat_id = os.getenv("JOCKER15M_CHAT_ID", "").strip() or self.jocker_chat_id
+        self._future_history_refresh = asyncio.Event()
+        self._future_next_prune = 0.0
         self._joker_accepted = OrderedDict()
         self._seen_order_ids = OrderedDict()
         self._next_order_request_id = 0
@@ -2287,49 +2284,99 @@ class AboodControlBot:
         ]
         return {"inline_keyboard": rows}
 
-    async def ingest_future_signals_text(self, text: str):
-        now_utc3 = datetime.now(tz=TZ_UTC3)
-        parsed_list = parse_future_signals_batch(text, now_utc3)
-        if not parsed_list:
-            await self.send_admin("⚠️ لم يتم العثور على إشارات مستقبلية بصيغة صحيحة في هذه الرسالة. تأكد من وجود الزوج والوقت والمدة (مثل: <code>EURUSD 14:01 1M CALL</code>).")
-            return
-
-        now_ep = time.time()
-        added_1m = 0
-        added_15m = 0
-        skipped_past = 0
-
-        for item in parsed_list:
-            if item["entry_epoch_utc"] < (now_ep - 5.0):
-                skipped_past += 1
+    def _queue_future_signals(self, text, now=None, posted_at=None):
+        now = now or datetime.now(tz=TZ_UTC3)
+        if posted_at is not None:
+            post = posted_at.astimezone(TZ_UTC3) if isinstance(posted_at, datetime) else datetime.fromtimestamp(posted_at, TZ_UTC3)
+            if post.date() != now.date():
+                return 0, 0, 0
+        items = parse_future_signals_batch(text, now)
+        added = past = 0
+        keys = {(q['po_symbol'], q['entry_epoch_utc'], q['duration_sec']): q['direction'] for q in self.future_pending_queue}
+        for item in items:
+            if item['entry_epoch_utc'] <= now.timestamp():
+                past += 1
                 continue
-            is_dup = any(
-                (q["base_code"] == item["base_code"] and q["is_otc"] == item["is_otc"] and abs(q["entry_epoch_utc"] - item["entry_epoch_utc"]) < 2 and q["duration_sec"] == item["duration_sec"])
-                for q in self.future_pending_queue
-            )
-            if not is_dup:
-                self.future_pending_queue.append(item)
-                if item["duration_sec"] == 60:
-                    added_1m += 1
-                else:
-                    added_15m += 1
+            key = item['po_symbol'], item['entry_epoch_utc'], item['duration_sec']
+            if key in keys:
+                if keys[key] != item['direction']:
+                    log("FUTURE_CONFLICT", f"{key[0]} {item['entry_time_utc3_str']}: اتجاه متعارض؛ لم يُضف أمر آخر")
+                continue
+            keys[key] = item['direction']
+            self.future_pending_queue.append(item)
+            added += 1
+        if added:
+            self.future_pending_queue.sort(key=lambda q: q['entry_epoch_utc'])
+            self.refresh_mode_state()
+        return added, past, len(items)
 
-        self.future_pending_queue.sort(key=lambda x: x["entry_epoch_utc"])
-        self.refresh_mode_state()
-
-        total_q = len(self.future_pending_queue)
-        c_1m = sum(1 for x in self.future_pending_queue if x["duration_sec"] == 60)
-        c_15m = sum(1 for x in self.future_pending_queue if x["duration_sec"] > 60)
-        past_note = f"\n⚠️ تم تجاوز <code>{skipped_past}</code> صفقة انتهى وقتها مسبقًا." if skipped_past > 0 else ""
-
+    async def ingest_future_signals_text(self, text: str):
+        added, past, parsed = self._queue_future_signals(text)
+        if not parsed:
+            await self.send_admin("⚠️ لم أجد إشارة مستقبلية صالحة. مثال: <code>EURUSD 14:01 1M CALL</code>، أو بطاقة متعددة الأسطر.")
+            return
         await self.send_admin(
-            f"✅ <b>تم فرز وإضافة الإشارات المستقبلية بنجاح!</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"➕ <b>المضاف من هذه الرسالة:</b> <code>{added_1m + added_15m}</code> صفقة (1M: <code>{added_1m}</code> | 15M: <code>{added_15m}</code>)\n"
-            f"📋 <b>إجمالي الجدول النشط الآن:</b> <code>{total_q}</code> صفقة (1M: <code>{c_1m}</code> | 15M: <code>{c_15m}</code>){past_note}\n"
-            f"<i>يمكنك إرسال أو توجيه بقية الرسائل الآن، أو الضغط على «▶️ بدء التداول».</i>",
-            self.build_main_keyboard()
+            f"📋 المستقبلية | المضاف: <code>{added}</code> | المتجاوز لفوات الوقت: <code>{past}</code> | في الجدول: <code>{len(self.future_pending_queue)}</code>",
+            self.build_main_keyboard(),
         )
+
+    def _source_channel_matches(self, target, chat_id, username=None):
+        target = str(target or '').strip()
+        if target.lstrip('-').isdigit():
+            return bool(chat_id) and self._normalize_chat_id_key(target) == self._normalize_chat_id_key(chat_id)
+        return bool(target and username) and target.lstrip('@').casefold() == username.lstrip('@').casefold()
+
+    def _ingest_future_post(self, text, chat_id, username, posted_at):
+        if not self.svc_enabled.get('FUTURE') or posted_at is None or not self._source_channel_matches(self.future_channel_id, chat_id, username):
+            return 0
+        added, _, _ = self._queue_future_signals(text, posted_at=posted_at)
+        if added:
+            log('FUTURE_LIVE', f'تمت جدولة {added} من منشور جديد')
+        return added
+
+    async def _recover_future_today(self, client):
+        target = self.future_channel_id
+        if not self.svc_enabled.get('FUTURE') or not target:
+            return 0
+        entity_key = int('-100' + self._normalize_chat_id_key(target)) if target.lstrip('-').isdigit() else target.lstrip('@')
+        try:
+            try:
+                entity = await client.get_input_entity(entity_key)
+            except (ValueError, TypeError):
+                entity = None
+                # A fresh Telethon StringSession may not have cached a private channel's access hash.
+                async for dialog in client.iter_dialogs():
+                    if getattr(dialog, 'is_channel', False) and self._source_channel_matches(target, dialog.id, getattr(dialog.entity, 'username', None)):
+                        entity = dialog.input_entity
+                        break
+                if entity is None:
+                    raise ValueError('future channel not found')
+            today = datetime.now(TZ_UTC3).date()
+            posts = []
+            async for msg in client.iter_messages(entity, limit=None):
+                if not self.svc_enabled.get('FUTURE') or self.future_channel_id != target:
+                    return 0
+                if not msg.date:
+                    continue
+                date = msg.date.astimezone(TZ_UTC3).date()
+                if date < today:
+                    break
+                if date == today:
+                    posts.append(msg)
+            added = 0
+            for msg in reversed(posts):
+                added += self._queue_future_signals(msg.raw_text or '', posted_at=msg.date)[0]
+            log('FUTURE_HISTORY', f'تم فحص {len(posts)} من منشورات اليوم وجدولة {added} إشارة متبقية')
+            return added
+        except Exception as exc:
+            log('FUTURE_HISTORY_ERR', f'{type(exc).__name__}؛ تأكّد من اشتراك جلسة Telethon في قناة المستقبلية وصحة المعرّف')
+            return 0
+
+    async def _future_history_worker(self, client):
+        while True:
+            await self._future_history_refresh.wait()
+            self._future_history_refresh.clear()
+            await self._recover_future_today(client)
 
     @staticmethod
     def _parse_dmy_date(val: str) -> datetime | None:
@@ -3721,6 +3768,8 @@ class AboodControlBot:
                         post_text = (c_post.get("text") or c_post.get("caption") or "").strip()
                         if post_text:
                             self._ingest_joker_post(post_text, post_chat.get("id"), post_chat.get("username"), c_post.get("message_id"), c_post.get("date"))
+                        if post_text and post_chat.get('type') == 'channel':
+                            self._ingest_future_post(post_text, post_chat.get('id'), post_chat.get('username'), c_post.get('date'))
                         if post_text and self._is_matching_signal_source(post_chat):
                             ukey = f"ch_{self._normalize_chat_id_key(post_chat.get('id'))}_{c_post.get('message_id')}"
                             await self.process_incoming_external_signal(post_text, ukey)
@@ -3987,6 +4036,8 @@ class AboodControlBot:
                                 new_on = not cur_on
                                 self._update_selected_account_svc(sv, enabled=new_on)
                                 if new_on:
+                                    if sv == "FUTURE":
+                                        self._future_history_refresh.set()
                                     self.selected_service_view = sv
                                     if not self.is_running:
                                         await self.send_admin("تم تفعيل الخدمة. اضغط بدء التداول عندما يكون الحساب الصحيح متصلًا.")
@@ -4767,7 +4818,7 @@ class AboodControlBot:
                             continue
 
                         if fwd_chat and fwd_chat.get("type") == "channel":
-                            if self.bot_engine_mode == "FUTURE" and text and re.search(r'\d{1,2}:\d{2}\s+(?:\d{1,2}M|M\d{1,2})', text, re.IGNORECASE):
+                            if self.awaiting_input is None and (self.bot_engine_mode == "FUTURE" or self.svc_enabled.get("FUTURE")) and parse_future_signals_batch(text, datetime.now(TZ_UTC3)):
                                 await self.ingest_future_signals_text(text)
                                 continue
                             ch_id = fwd_chat.get("id")
@@ -5118,7 +5169,7 @@ class AboodControlBot:
                                 pass
 
                         # السماح باللصق أو التوجيه المباشر لقوائم الإشارات المستقبلية عندما يكون الوضع النشط FUTURE
-                        if self.bot_engine_mode == "FUTURE" and self.awaiting_input is None and re.search(r'\d{1,2}:\d{2}\s+(?:\d{1,2}M|M\d{1,2})', text, re.IGNORECASE):
+                        if self.awaiting_input is None and (self.bot_engine_mode == "FUTURE" or self.svc_enabled.get("FUTURE")) and parse_future_signals_batch(text, datetime.now(TZ_UTC3)):
                             await self.ingest_future_signals_text(text)
                             continue
 
@@ -6254,6 +6305,10 @@ class AboodControlBot:
 
     async def precision_entry_watcher(self):
         while True:
+            if not self.is_running and time.monotonic() >= self._future_next_prune:
+                self._future_next_prune = time.monotonic() + 1
+                now_ep = time.time()
+                self.future_pending_queue[:] = [q for q in self.future_pending_queue if q['entry_epoch_utc'] > now_ep]
             if not self.is_running or (not self.locked_candidates and not self.active_trades and not self.sig_pending_queue and not self.pulse_pending_signal and not self.future_pending_queue and not self.jocker1m_pending_queue and not self.jocker_pending_queue and not self.exploit_pending_queue):
                 await asyncio.sleep(0.02)
                 continue
@@ -6575,7 +6630,10 @@ class AboodControlBot:
                         log("FUTURE_LATE", f"تجاهل إشارة مستقبلية متأخرة: {f_item['asset']} ({f_item['entry_time_utc3_str']})")
                         continue
 
-                    asset = self.resolve_signal_asset(f_item["base_code"], f_item["is_otc"])
+                    asset = f_item["po_symbol"]  # Never switch a real-market signal to OTC (or vice versa).
+                    if self.open_assets and asset not in self.open_assets:
+                        log('FUTURE_MARKET_SKIP', f'{asset}: السوق المحدد غير متاح')
+                        continue
                     sig_sym_clean = self.format_signal_symbol(asset)
                     dir_line = "┃ 🔴 <b>PUT DOWN 📉</b>" if f_item["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
                     fut_card = (
@@ -6588,7 +6646,7 @@ class AboodControlBot:
                         f"╰━━━━━━━━━━━━━━━╯"
                     )
                     posted_uid = self.enqueue_new_signal(fut_card)
-                    exact_candle_start = (int(f_item["entry_epoch_utc"] // 60) * 60) + int(round(self.server_hour_shift))
+                    exact_candle_start = int(f_item["entry_epoch_utc"] + round(self.server_hour_shift))
                     log("FUTURE_EXEC", f"🗓️ تنفيذ إشارة مستقبلية {sig_sym_clean} ({f_item['duration_label']}) الساعة {f_item['entry_time_utc3_str']}")
                     await self.open_trade(
                         asset,
@@ -7510,6 +7568,7 @@ class AboodControlBot:
 
         while True:
             client = None
+            future_history_task = None
             try:
                 api_id_int = int(TG_API_ID)
                 client = TelegramClient(StringSession(TG_SESSION_STRING), api_id_int, TG_API_HASH)
@@ -7548,6 +7607,10 @@ class AboodControlBot:
                         uname = str(getattr(chat, "username", "") or "").strip().lstrip("@").lower()
                         ch_title = (getattr(chat, "title", None) or getattr(chat, "username", None) or "").strip()
 
+                        posted_at = event.message.date
+                        if event.is_channel and getattr(chat, 'broadcast', False):
+                            self._ingest_future_post(txt, cid, uname, posted_at)
+                        self._ingest_joker_post(txt, cid, uname, event.id, posted_at)
                         target_id = self.sig_source_chat_id.strip().replace("-100", "")
                         clean_cid = self._normalize_chat_id_key(cid)
                         target_user = self.sig_source_username.strip().lstrip("@").lower()
@@ -7573,10 +7636,11 @@ class AboodControlBot:
                                 self._save_bot_state()
                             await self.process_exploit_channel_message(txt)
 
-                        self._ingest_joker_post(txt, cid, uname, event.id, event.message.date)
                     except Exception as ev_err:
                         log("TELETHON_MSG_ERR", f"خطأ أثناء قراءة رسالة Telethon: {ev_err}")
 
+                self._future_history_refresh.set()
+                future_history_task = asyncio.create_task(self._future_history_worker(client))
                 await client.run_until_disconnected()
             except Exception as e:
                 self.telethon_connected = False
@@ -7584,6 +7648,9 @@ class AboodControlBot:
                 await asyncio.sleep(5)
             finally:
                 self.telethon_connected = False
+                if future_history_task:
+                    future_history_task.cancel()
+                    await asyncio.gather(future_history_task, return_exceptions=True)
                 if client:
                     try:
                         await client.disconnect()
