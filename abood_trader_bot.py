@@ -6931,8 +6931,8 @@ class AboodControlBot:
         pair = html.escape(trade['asset'])
         card = (f"📊 <code>{pair}</code>\n{dot} <b>{trade['direction'].upper()}</b>\n"
                 f"🕒 <code>{self._manual_clock(trade['entry_wall'])}</code> [UTC+3]\n"
-                f"⌛ <b>{trade['duration_sec']//60} دقيقة</b>\n"
-                f"<i>{'وقت فتح المنصة' if broker_time is not None else 'وقت إرسال الأمر'} · {'Demo' if self.is_demo_mode else 'Live'}</i>")
+                f"⌛ <b>{trade['duration_sec']//60} M</b>\n"
+                )
         trade['signal_uid'] = self.enqueue_new_signal(card, source='EXPLOITS')
         self._risk_note('manual_entry', '🌿 خذ نفسًا. التزم بالمبلغ الذي اخترته مسبقًا، ولا تستعجل صفقة ثانية.')
 
