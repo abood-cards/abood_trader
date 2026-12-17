@@ -1,5 +1,7 @@
 import asyncio
 import html
+import hashlib
+import hmac
 import inspect
 import json
 import math
@@ -993,6 +995,10 @@ class AboodControlBot:
         self._future_history_refresh = asyncio.Event()
         self._future_next_prune = 0.0
         self._joker_accepted = OrderedDict()
+        key = os.getenv('JOKER_BRIDGE_SECRET', '').strip()
+        self._joker_bridge_secret = key.encode() if len(key) >= 32 else b''
+        if key and not self._joker_bridge_secret:
+            raise ValueError('JOKER_BRIDGE_SECRET must contain at least 32 characters')
         self._seen_order_ids = OrderedDict()
         self._next_order_request_id = 0
         self._connection_auth_frame = None
@@ -4399,7 +4405,8 @@ class AboodControlBot:
         text = (c_post.get('text') or c_post.get('caption') or '').strip()
         if not text or post_chat.get('type') != 'channel' or self._is_output_channel(post_chat.get('id')):
             return
-        self._ingest_joker_post(text, post_chat.get('id'), post_chat.get('username'), c_post.get('message_id'), c_post.get('date'))
+        if not self._joker_bridge_secret:
+            self._ingest_joker_post(text, post_chat.get('id'), post_chat.get('username'), c_post.get('message_id'), c_post.get('date'))
         self._ingest_future_post(text, post_chat.get('id'), post_chat.get('username'), c_post.get('date'))
         if self._is_matching_signal_source(post_chat):
             key = f"ch_{self._normalize_chat_id_key(post_chat.get('id'))}_{c_post.get('message_id')}"
@@ -8194,6 +8201,9 @@ class AboodControlBot:
         app = web.Application()
         app.router.add_get("/", health_handler)
         app.router.add_get("/health", health_handler)
+        if self._joker_bridge_secret:
+            app.router.add_post('/joker-bridge', self._joker_bridge_request)
+            log('JOKER_BRIDGE', 'الجسر مفعّل؛ الاستقبال المباشر للجوكر متوقف')
 
         runner = web.AppRunner(app)
         await runner.setup()
@@ -8211,7 +8221,42 @@ class AboodControlBot:
             return s[1:]
         return s
 
-    def _ingest_joker_post(self, text, chat_id, username, message_id, posted_at=None):
+    async def _joker_bridge_request(self, request):
+        if not self._joker_bridge_secret:
+            raise web.HTTPNotFound()
+        stamp = request.headers.get('X-Joker-Timestamp', '')
+        signature = request.headers.get('X-Joker-Signature', '')
+        if not re.fullmatch(r'[0-9]{10}', stamp) or abs(time.time() - int(stamp)) > 30 or not re.fullmatch(r'[a-f0-9]{64}', signature):
+            raise web.HTTPUnauthorized()
+        body = bytearray()
+        try:
+            async with asyncio.timeout(3):
+                async for chunk in request.content.iter_chunked(4096):
+                    body.extend(chunk)
+                    if len(body) > 16384:
+                        raise web.HTTPRequestEntityTooLarge(max_size=16384, actual_size=len(body))
+        except TimeoutError:
+            raise web.HTTPRequestTimeout()
+        expected = hmac.new(self._joker_bridge_secret, stamp.encode() + b'.' + body, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(signature, expected):
+            raise web.HTTPUnauthorized()
+        try:
+            data = json.loads(body)
+            source, chat, mid, text, posted = (data[k] for k in ('source','chat_id','message_id','text','posted_at'))
+            if source not in ('JOCKER1M_1M', 'JOCKER15M') or type(chat) is not int or not str(chat).startswith('-100') or type(mid) is not int or mid < 1 or not isinstance(text, str) or not 0 < len(text) <= 4096 or type(posted) is not int or not -10 <= time.time() - posted <= 120:
+                raise ValueError('invalid event')
+        except (ValueError, TypeError, KeyError, RecursionError):
+            raise web.HTTPBadRequest()
+        target = self.jocker1m_chat_id if source == 'JOCKER1M_1M' else self.jocker_chat_id
+        if self._is_output_channel(chat) or not target.lstrip('-').isdigit() or not self._source_channel_matches(target, chat):
+            return web.json_response({'status':'source_mismatch'}, status=403)
+        key = (source, self._normalize_chat_id_key(chat), mid)
+        if key in self._joker_accepted:
+            return web.json_response({'status':'duplicate'})
+        outcome = self._ingest_joker_post(text, chat, None, mid, posted, bridge_source=source)
+        return web.json_response({'status': outcome or 'ignored'})
+
+    def _ingest_joker_post(self, text, chat_id, username, message_id, posted_at=None, *, bridge_source=None):
         if self._is_output_channel(chat_id):
             return
         text = unicodedata.normalize('NFKC', text or '').translate(dict.fromkeys(map(ord, '\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff')))
@@ -8221,6 +8266,8 @@ class AboodControlBot:
             ("JOCKER1M_1M", self.jocker1m_chat_id, self.jocker1m_pending_queue, parse_jocker1m_signal, self.JOKER1M_LATE_WINDOW),
             ("JOCKER15M", self.jocker_chat_id, self.jocker_pending_queue, parse_jocker15m_signal, 10),
         ):
+            if bridge_source and bridge_source != source:
+                continue
             target = str(target or "").strip()
             if not target:
                 continue
@@ -8246,7 +8293,8 @@ class AboodControlBot:
             except (ValueError, OverflowError):
                 clock = TZ_UTC3
                 log('JOKER_CLOCK_CONFIG', f'{offset_var}: قيمة غير صالحة؛ استخدام UTC+3')
-            item = parser(text, now.astimezone(clock))
+            reference = datetime.fromtimestamp(posted_ts, clock) if bridge_source else now.astimezone(clock)
+            item = parser(text, reference)
             if not item:
                 self._joker_status[source] = 'وصل منشور؛ لم يطابق صيغة الدخول'
                 log("JOKER_PARSE_SKIP", f"{source} | رسالة {message_id}: لا يوجد زوج ووقت واتجاه واضح")
@@ -8284,6 +8332,8 @@ class AboodControlBot:
                 pending.append(item)
                 pending.sort(key=lambda x: x["entry_epoch_utc"])
             log("JOKER_QUEUED", f"{source} | رسالة {message_id}: في طابور النشر؛ الدخول {'مجدول' if trade_queued else 'غير مجدول'}")
+            if bridge_source:
+                return "scheduled" if trade_queued else "publish_only"
 
     async def _refresh_service_channel_name(self, client, svc_key: str, raw_chat_id: str):
         if not client or not raw_chat_id:
@@ -8336,7 +8386,8 @@ class AboodControlBot:
                         # Route known numeric channels before any network-dependent metadata lookup.
                         if not event.is_channel or self._is_output_channel(event.chat_id):
                             return
-                        self._ingest_joker_post(txt, event.chat_id, None, event.id, event.message.date)
+                        if not self._joker_bridge_secret:
+                            self._ingest_joker_post(txt, event.chat_id, None, event.id, event.message.date)
                         chat = event.chat
                         if chat is None:
                             chat = await asyncio.wait_for(event.get_chat(), 4)
@@ -8347,7 +8398,8 @@ class AboodControlBot:
                         posted_at = event.message.date
                         if event.is_channel and getattr(chat, 'broadcast', False):
                             self._ingest_future_post(txt, cid, uname, posted_at)
-                        self._ingest_joker_post(txt, cid, uname, event.id, posted_at)
+                        if not self._joker_bridge_secret:
+                            self._ingest_joker_post(txt, cid, uname, event.id, posted_at)
                         target_id = self.sig_source_chat_id.strip().replace("-100", "")
                         clean_cid = self._normalize_chat_id_key(cid)
                         target_user = self.sig_source_username.strip().lstrip("@").lower()
