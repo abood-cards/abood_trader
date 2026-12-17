@@ -756,7 +756,7 @@ class AboodControlBot:
         self.selected_service_view = "CHESS"
         self.ui_screen = "GENERAL"
         self.svc_enabled = {
-            "CHESS": False,
+            "CHESS": True,
             "SIGNALS": False,
             "FUTURE": False,
             "JOCKER15M": False,
@@ -985,7 +985,6 @@ class AboodControlBot:
         self.daily_records = []
         self.total_turnover = 0.0
         self._load_bot_state()
-        self._set_chess_enabled(False)  # Explicit opt-in each process start.
         # Deployment settings take precedence over stale saved source IDs.
         self.future_channel_id = os.getenv("FUTURE_CHANNEL_ID", "").strip() or self.future_channel_id
         self.jocker_chat_id = os.getenv("JOCKER15M_CHAT_ID", "").strip() or self.jocker_chat_id
@@ -1495,7 +1494,7 @@ class AboodControlBot:
                 "JOCKER15M": 2.0,
                 "EXPLOITS": 2.0,
             },
-            "services": {"CHESS": False, "SIGNALS": False, "FUTURE": False,
+            "services": {"CHESS": True, "SIGNALS": False, "FUTURE": False,
                          "JOCKER15M": False, "JOCKER1M_1M": False, "EXPLOITS": False},
             "limits_enabled": False,
             "profit_limit": 50.0,
@@ -1615,7 +1614,6 @@ class AboodControlBot:
         self.auth_frame = build_auth_frame_with_mode(frame, self.is_demo_mode) if valid else ""
 
     def _prepare_account_switch(self, demo: bool):
-        self._set_chess_enabled(False)
         self.manual_panel = None
         self.manual_amount_context = None
         self.manual_pending.clear()
@@ -2248,21 +2246,11 @@ class AboodControlBot:
             except Exception as exc:
                 log("SUB_WARN", type(exc).__name__)
 
-    def _set_chess_enabled(self, enabled: bool):
-        self.svc_enabled['CHESS'] = bool(enabled)
-        if not enabled:
-            self.locked_candidates.clear()
-            self.pending_martingale_steps.clear()
-            self.global_step_index = 0
-            for trade in self.active_trades:
-                if trade.get('source', 'CHESS') == 'CHESS':
-                    trade['chess_followups_disabled'] = True
-        self.refresh_mode_state()
-
     def switch_pair_keep_global(self, reason: str):
         log("MODE", f"تغيير الزوج مع استمرار التدبيل العام ({self.global_step_index + 1}/{self.global_steps}) — {reason}")
+        self.mode = "SCANNING"
         self.locked_candidates.clear()
-        self.refresh_mode_state()
+        self.active_trades.clear()
 
     def full_reset_to_scanning(self, reason: str):
         if not self.is_running:
@@ -3705,21 +3693,17 @@ class AboodControlBot:
         self.exploit_mtg_steps = int(ms.get("EXPLOITS", self.exploit_mtg_steps))
         self.exploit_mtg_multiplier = float(mm.get("EXPLOITS", self.exploit_mtg_multiplier))
         for k in ("CHESS", "SIGNALS", "FUTURE", "JOCKER15M", "JOCKER1M_1M", "EXPLOITS"):
-            if k != "CHESS":
-                self.svc_enabled[k] = bool(sv.get(k, False))
+            self.svc_enabled[k] = bool(sv.get(k, False))
         self.limits_enabled = bool(cfg.get("limits_enabled", False))
         self.profit_limit = float(cfg.get("profit_limit", 50.0))
         self.loss_limit = float(cfg.get("loss_limit", 50.0))
 
     def _update_selected_account_svc(self, svc_key: str, *, enabled: bool | None = None, amount: float | None = None, steps: int | None = None, mult: float | None = None):
-        acc = self.get_active_account() if enabled is not None else self._get_target_cfg_account()
+        acc = self._get_target_cfg_account()
         cfg = acc["cfg"]
         if enabled is not None:
             cfg.setdefault("services", {})[svc_key] = bool(enabled)
-            if svc_key == 'CHESS':
-                self._set_chess_enabled(enabled)
-            else:
-                self.svc_enabled[svc_key] = bool(enabled)
+            self.svc_enabled[svc_key] = bool(enabled)
         if amount is not None:
             cfg.setdefault("base_amounts", {})[svc_key] = float(amount)
         if steps is not None:
@@ -3876,9 +3860,7 @@ class AboodControlBot:
                 cfg['mtg_mult'][service] = opts[prefix + 'mtg_multiplier']
         cfg['base_amounts']['EXPLOITS'] = self.exploit_base_amount = manual['amount']
         cfg['manual_settings'] = {k: v for k, v in manual.items() if k != 'amount'}
-        self._set_chess_enabled(False)
         cfg['services'].update(opts['svc_enabled'])
-        cfg['services']['CHESS'] = False
         for k in ('limits_enabled','profit_limit','loss_limit'):
             cfg[k] = opts[k]
         self.manual_panel = self.manual_amount_context = None
@@ -5318,14 +5300,7 @@ class AboodControlBot:
                         if 0 <= idx < len(self.accounts):
                             acc = self.accounts[idx]
                             sv = acc.setdefault("cfg", self._default_acc_settings()).setdefault("services", {})
-                            if sv_k not in self.svc_enabled:
-                                continue
-                            if idx == self.active_account_idx and sv_k == 'CHESS':
-                                sv[sv_k] = not self.svc_enabled[sv_k]
-                                self._set_chess_enabled(sv[sv_k])
-                                self._save_bot_state()
-                            else:
-                                sv[sv_k] = not bool(sv.get(sv_k, True))
+                            sv[sv_k] = not bool(sv.get(sv_k, True))
                             self._save_accounts_storage()
                             sv_kb = {
                                 "inline_keyboard": [
@@ -6765,7 +6740,7 @@ class AboodControlBot:
         return (m5, m4, m3, m2, m1, m_open), (c5, c4, c3, c2, c1, c_open)
 
     def print_five_candles(self, asset: str, force: bool = False):
-        if not self.is_running or not self.svc_enabled.get('CHESS', False):
+        if self.bot_engine_mode != "CHESS":
             return
 
         if self.sixth_candle_enabled:
@@ -7205,16 +7180,11 @@ class AboodControlBot:
 
             if self.jocker1m_pending_queue and self.svc_enabled.get('JOCKER1M_1M'):
                 for item in self.jocker1m_pending_queue[:]:
-                    if not self.is_running or not self.svc_enabled.get('JOCKER1M_1M', False):
-                        break
-                    if item not in self.jocker1m_pending_queue:
-                        continue
                     now = time.time()
                     epoch = item['entry_epoch_utc']
                     uid = item.get('signal_uid')
                     if now - epoch > self.JOKER1M_LATE_WINDOW:
                         self.jocker1m_pending_queue.remove(item)
-                        self._joker_status['JOCKER1M_1M'] = f"{item['po_symbol']}: فاتت نافذة الدخول"
                         log('JOKER1M_LATE', f"{item['po_symbol']} | تأخر {now - epoch:.1f} ث")
                         self.enqueue_signal_reply(uid, '⚠️ لم يُرسل أمر 1M: انتهت نافذة الدخول.')
                         continue
@@ -7226,15 +7196,11 @@ class AboodControlBot:
                     asset = item['po_symbol']
                     if self.open_assets and asset not in self.open_assets:
                         self.jocker1m_pending_queue.remove(item)
-                        self._joker_status['JOCKER1M_1M'] = f'{asset}: السوق المحدد غير متاح' 
                         self.enqueue_signal_reply(uid, '⚠️ لم يُرسل أمر 1M: السوق المحدد في الإشارة غير متاح.')
                         continue
                     self.jocker1m_pending_queue.remove(item)
-                    self._joker_status['JOCKER1M_1M'] = f'{asset}: محاولة إرسال أمر 1M'
-                    sent = await self.open_trade(asset, item['direction'], 0, 0, 0, uid,
-                                                 trade_source='JOCKER1M_1M', duration_sec=60)
-                    if self._joker_status['JOCKER1M_1M'].endswith('محاولة إرسال أمر 1M'):
-                        self._joker_status['JOCKER1M_1M'] = f'{asset}: ' + ('أُرسل الأمر؛ بانتظار التأكيد' if sent else 'لم يتأكد الإرسال؛ راجع السجل')
+                    await self.open_trade(asset, item['direction'], 0, 0, 0, uid,
+                                          trade_source='JOCKER1M_1M', duration_sec=60)
 
             # ========================================================
             # 1) فحص الصفقات النشطة التي حان إغلاقها الآن (للشطرنج وقناة الإشارات)
@@ -7269,11 +7235,6 @@ class AboodControlBot:
                         self.enqueue_signal_reply(sig_uid, "⚠️ تعذّر التحقق من الأمر أو سعر فتحه. راجع سجل المنصة؛ لم تُرسل تدبيلة.")
                         continue
                     result = self.evaluate_trade_result(trade)
-                    if t_source == 'CHESS' and (not self.svc_enabled.get('CHESS', False) or trade.get('chess_followups_disabled')):
-                        if result in ('WIN', 'LOSS'):
-                            self.record_trade_outcome(sig_sym, result == 'WIN', attempt_num=g_idx + 1, trade_source='CHESS')
-                        self.enqueue_signal_reply(sig_uid, f"♟ نتيجة الشطرنج (تقديرية): {result}؛ لا متابعة بعد إيقاف الخدمة.")
-                        continue
                     if result == "UNKNOWN":
                         self.enqueue_signal_reply(sig_uid, "⚠️ لا توجد بيانات كافية لتقدير النتيجة؛ لم تُرسل تدبيلة.")
                         continue
@@ -7347,7 +7308,7 @@ class AboodControlBot:
                             direction,
                             g_idx=g_idx,
                             p_idx=p_idx,
-                            trade_minute=0 if t_source == 'JOCKER1M_1M' else (int(server_now // 60) * 60),
+                            trade_minute=(int(server_now // 60) * 60),
                             signal_uid=sig_uid,
                             is_draw_retry=True,
                             is_cont_entry=is_cont,
@@ -7365,8 +7326,7 @@ class AboodControlBot:
                     if t_source in ("SIGNALS", "PULSE", "FUTURE", "JOCKER15M", "JOCKER1M_1M", "EXPLOITS"):
                         next_g_idx = g_idx + 1
                         if next_g_idx < len(ladder) and self.is_running and self.svc_enabled.get(t_source, True):
-                            # Joker 1M orders use a relative duration on the broker, including follow-ups.
-                            mtg_start_min = 0 if t_source == 'JOCKER1M_1M' else ((int(server_now // 60) * 60) if t_dur > 60 else next_minute)
+                            mtg_start_min = (int(server_now // 60) * 60) if t_dur > 60 else next_minute
                             await self.open_trade(
                                 asset,
                                 direction,
@@ -8030,8 +7990,6 @@ class AboodControlBot:
                 self._manual_schedule_panel_refresh()
             elif trade["initial_order"]:
                 self.enqueue_signal_reply(trade["signal_uid"], f"✅ <b>المنصة أكّدت الدخول</b> | <code>{html.escape(trade['asset'])}</code>")
-            if source in self.JOKER_SOURCES:
-                self._joker_status[source] = f"{trade['asset']}: أكدت المنصة الطلب {trade['request_id']}"
             log("ORDER_OK", f"{source} | {trade['asset']} | الطلب {trade['request_id']}")
             return
 
@@ -8060,7 +8018,7 @@ class AboodControlBot:
                     if isinstance(item, list) and len(item) >= 3:
                         asset, ts, price = str(item[0]), item[1], float(item[2])
                         self.update_candle_from_tick(asset, ts, price)
-                        if self.is_running and self.svc_enabled.get("CHESS", False):
+                        if self.svc_enabled.get("CHESS", False):
                             if self.fast_mode or self.mode == "SCANNING" or asset in locked_assets or asset in active_assets:
                                 await self.process_market_logic(asset, force_print=False)
             return
@@ -8073,14 +8031,13 @@ class AboodControlBot:
                 self.update_candle_from_history(asset, history_rows)
             if candles_rows:
                 self.update_candle_from_history(asset, candles_rows)
-            if (history_rows or candles_rows) and self.is_running and self.svc_enabled.get('CHESS', False):
+            if history_rows or candles_rows:
                 await self.process_market_logic(asset, force_print=True)
         elif isinstance(data, list) and len(data) > 0 and event_name in (
             "history", "loadHistoryPeriod", "loadHistoryPeriodFast", "updateHistoryNew", "updateHistoryNewFast"
         ):
             self.update_candle_from_history(self.active_symbol, data)
-            if self.is_running and self.svc_enabled.get('CHESS', False):
-                await self.process_market_logic(self.active_symbol, force_print=True)
+            await self.process_market_logic(self.active_symbol, force_print=True)
 
     async def keepalive_heartbeat_loop(self, ws):
         while True:
@@ -8093,34 +8050,64 @@ class AboodControlBot:
                 break
 
     async def scanner_rotation_loop(self, ws):
-        idx = focus_idx = 0
-        while ws is self.ws:
-            if not self.authenticated or not self.is_running:
-                await asyncio.sleep(0.2)
+        for _ in range(30):
+            if self.authenticated:
+                break
+            await asyncio.sleep(0.2)
+
+        if not self.authenticated:
+            return
+
+        idx = 0
+        focus_idx = 0
+        while True:
+            if not self.is_running:
+                await asyncio.sleep(1)
                 continue
 
-            # Subscribe only to scheduled/active assets. This is shared quote maintenance, not chess analysis.
-            now = time.time()
-            target_pairs = [t['asset'] for t in self.active_trades]
-            for key, queue in (('JOCKER1M_1M', self.jocker1m_pending_queue), ('JOCKER15M', self.jocker_pending_queue),
-                               ('FUTURE', self.future_pending_queue), ('SIGNALS', self.sig_pending_queue)):
-                if self.svc_enabled.get(key, False):
-                    target_pairs.extend((item.get('po_symbol') or item.get('asset')) for item in queue
-                                        if -10 <= item['entry_epoch_utc'] - now <= 120)
-            target_pairs = list(dict.fromkeys(a for a in target_pairs if a))
-            if target_pairs:
-                pair = target_pairs[focus_idx % len(target_pairs)]
-                focus_idx += 1
-                try:
-                    await asyncio.wait_for(self.ensure_subscribed(pair), 1)
-                    if not self.svc_enabled.get('CHESS', False) and self.is_running and ws is self.ws:
-                        await asyncio.wait_for(ws.send('42' + json.dumps(['changeSymbol', {'asset':pair, 'period':60}])), 1)
-                except asyncio.TimeoutError:
-                    log('QUOTE_TIMEOUT', 'مهلة تحديث أسعار الصفقات؛ سيُعاد الفحص')
-                except Exception:
-                    return
-            if not self.svc_enabled.get('CHESS', False) or not self.is_running or ws is not self.ws:
-                await asyncio.sleep(0.5 if target_pairs else 0.2)
+            if self.svc_enabled.get("JOCKER1M_1M", False):
+                j1_pairs = list(dict.fromkeys([j.get("po_symbol") or self.resolve_signal_asset(j["base_code"], j["is_otc"]) for j in self.jocker1m_pending_queue] + [t["asset"] for t in self.active_trades if t.get("source") == "JOCKER1M_1M"]))
+                for jp in j1_pairs:
+                    if jp:
+                        await self.ensure_subscribed(jp)
+
+            # في وضع الإشارات المستقبلية (FUTURE): الاشتراك المسبق في العملات القادمة خلال 3 دقائق والنشطة
+            if self.bot_engine_mode == "FUTURE" and not self.svc_enabled.get("CHESS", False):
+                now_ep = time.time()
+                upcoming_assets = [
+                    f["po_symbol"] for f in self.future_pending_queue
+                    if -5 <= (f["entry_epoch_utc"] - now_ep) <= 180
+                ]
+                target_pairs = list(dict.fromkeys(upcoming_assets + [t["asset"] for t in self.active_trades]))
+                if target_pairs:
+                    pair = target_pairs[focus_idx % len(target_pairs)]
+                    focus_idx += 1
+                    await self.ensure_subscribed(pair)
+                    try:
+                        await ws.send(f'42["changeSymbol",{{"asset":"{pair}","period":60}}]')
+                    except Exception:
+                        break
+                    await asyncio.sleep(0.8)
+                else:
+                    await asyncio.sleep(1.5)
+                continue
+
+            # في وضع قناة الإشارات (SIGNALS): نكتفي بالاشتراك في العملات المجدولة والنشطة
+            if self.bot_engine_mode == "SIGNALS" and not self.svc_enabled.get("CHESS", False):
+                target_pairs = list(dict.fromkeys(
+                    [s["asset"] for s in self.sig_pending_queue] + [t["asset"] for t in self.active_trades]
+                ))
+                if target_pairs:
+                    pair = target_pairs[focus_idx % len(target_pairs)]
+                    focus_idx += 1
+                    await self.ensure_subscribed(pair)
+                    try:
+                        await ws.send(f'42["changeSymbol",{{"asset":"{pair}","period":60}}]')
+                    except Exception:
+                        break
+                    await asyncio.sleep(0.8)
+                else:
+                    await asyncio.sleep(1.5)
                 continue
 
             if not self.fast_mode and self.active_trades:
@@ -8173,16 +8160,12 @@ class AboodControlBot:
                 except Exception:
                     break
 
-            if not self.is_running or not self.svc_enabled.get('CHESS', False) or ws is not self.ws:
-                continue
             self.active_symbol = pair
             self.req_index += 1
             now_ts = int(self.get_server_now())
             try:
                 log("SCAN", f"--- فحص [{self.get_scope_label()}]: {pair} ({payout}%) ---")
                 await ws.send(f'42["changeSymbol",{{"asset":"{pair}","period":60}}]')
-                if not self.is_running or not self.svc_enabled.get('CHESS', False) or ws is not self.ws:
-                    continue
                 history_req = {
                     "asset": pair,
                     "index": self.req_index,
@@ -8195,7 +8178,7 @@ class AboodControlBot:
                 break
 
             await asyncio.sleep(SCAN_INTERVAL_PER_PAIR)
-            if self.is_running and self.svc_enabled.get('CHESS', False) and len(self.locked_candidates) < self.max_locked_pairs:
+            if self.is_running and len(self.locked_candidates) < self.max_locked_pairs:
                 self.print_five_candles(pair, force=True)
 
     # ==========================================
