@@ -11,6 +11,7 @@ import secrets
 import statistics
 import sys
 import time
+import unicodedata
 from datetime import datetime, timezone, timedelta
 import aiohttp
 from aiohttp import web
@@ -71,6 +72,7 @@ DEFAULT_LIVE_AUTH_FRAME = os.getenv(
 ACCOUNTS_FILE = "accounts.json"
 PREFERENCES_FILE = os.getenv("BOT_PREFERENCES_FILE", "trader_preferences.json")
 STATE_FILE = "bot_state.json"
+CHANNEL_SETTINGS_FILE = os.getenv("BOT_CHANNEL_SETTINGS_FILE", "trader_channels.json")
 
 FALLBACK_CURRENCIES = [
     "EURUSD_otc", "GBPUSD_otc", "USDJPY_otc", "AUDUSD_otc", "USDCAD_otc",
@@ -961,6 +963,7 @@ class AboodControlBot:
         # نظام ربط الردود على رسائل القناة لكل صفقة (Reply Threading)
         self.channel_queues = {source: asyncio.Queue() for source in OUTPUT_CHANNEL_VARS}
         self.output_channels = self._load_output_channels()
+        self._channel_input = None
         self._future_publications = OrderedDict()  # key -> (direction, signal UID)
         self.signal_seq = 0
 
@@ -980,6 +983,7 @@ class AboodControlBot:
         self.future_channel_id = os.getenv("FUTURE_CHANNEL_ID", "").strip() or self.future_channel_id
         self.jocker_chat_id = os.getenv("JOCKER15M_CHAT_ID", "").strip() or self.jocker_chat_id
         self.jocker1m_chat_id = os.getenv("JOCKER1M_CHAT_ID", "").strip() or self.jocker1m_chat_id
+        self._load_channel_overrides()
         self._future_history_refresh = asyncio.Event()
         self._future_next_prune = 0.0
         self._joker_accepted = OrderedDict()
@@ -2090,6 +2094,124 @@ class AboodControlBot:
             log('CHANNEL_CONFIG', 'توجد وجهات مكررة؛ عُطّل النشر إلى الوجهات المشتركة')
         return {k:v for k,v in destinations.items() if v not in invalid}
 
+    CHANNEL_LABELS = {'CHESS':'الشطرنج', 'JOCKER1M_1M':'الجوكر 1M', 'JOCKER15M':'الجوكر 15M',
+                      'FUTURE':'المستقبلية', 'EXPLOITS':'الدخول اليدوي', 'SIGNALS':'الإشارات الخارجية'}
+    JOKER_SOURCES = {'JOCKER1M_1M':'jocker1m_chat_id', 'JOCKER15M':'jocker_chat_id'}
+
+    @staticmethod
+    def _channel_ref(raw, *, output=False):
+        raw = str(raw or '').strip()
+        link = re.fullmatch(r'https?://(?:www\.)?t\.me/([A-Za-z][A-Za-z0-9_]{3,31})/?', raw, re.I)
+        if link:
+            raw = '@' + link[1]
+        if re.fullmatch(r'@[A-Za-z][A-Za-z0-9_]{3,31}', raw):
+            return raw.lower()
+        if re.fullmatch(r'-100[1-9][0-9]{2,14}', raw):
+            return raw
+        if not output and re.fullmatch(r'[1-9][0-9]{2,14}', raw):
+            return '-100' + raw
+        raise ValueError('channel reference')
+
+    def _load_channel_overrides(self):
+        self._channel_overrides = {'out': {}, 'in': {}}
+        try:
+            with open(CHANNEL_SETTINGS_FILE, encoding='utf-8') as f:
+                data = json.loads(f.read(16384))
+            for mode, valid in (('out', OUTPUT_CHANNEL_VARS), ('in', self.JOKER_SOURCES)):
+                for key, raw in data.get(mode, {}).items():
+                    if key in valid:
+                        self._channel_overrides[mode][key] = self._channel_ref(raw, output=True)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, AttributeError):
+            log('CHANNEL_CONFIG', 'تعذر قراءة بعض إعدادات القنوات المحفوظة')
+        self.output_channels.update(self._channel_overrides['out'])
+        for key, value in self._channel_overrides['in'].items():
+            setattr(self, self.JOKER_SOURCES[key], value)
+        counts = list(self.output_channels.values())
+        self.output_channels = {k:v for k,v in self.output_channels.items() if counts.count(v) == 1}
+
+    def _commit_channel(self, mode, source, value):
+        data = {k: dict(v) for k,v in self._channel_overrides.items()}
+        data[mode][source] = value
+        temp = None
+        try:
+            directory = os.path.dirname(os.path.abspath(CHANNEL_SETTINGS_FILE))
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory, delete=False) as f:
+                temp = f.name
+                json.dump(data, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp, CHANNEL_SETTINGS_FILE)
+        finally:
+            if temp and os.path.exists(temp):
+                os.unlink(temp)
+        self._channel_overrides = data
+        if mode == 'out':
+            self.output_channels[source] = value
+        else:
+            setattr(self, self.JOKER_SOURCES[source], value)
+            queue = self.jocker1m_pending_queue if source == 'JOCKER1M_1M' else self.jocker_pending_queue
+            queue.clear()
+            self.refresh_mode_state()
+
+    def _channels_panel(self):
+        lines = ['📡 <b>قنوات النشر والمصادر</b>', 'اختر الخدمة ثم أرسل المعرّف أو @اسم_القناة أو وجّه منشورًا منها.']
+        rows = []
+        for key, label in self.CHANNEL_LABELS.items():
+            configured = self.output_channels.get(key, 'غير مضبوطة')
+            lines.append(f'{label}: <code>{html.escape(configured)}</code>')
+            row = [{'text': f'📤 {label}', 'callback_data': f'chan:out:{key}'}]
+            if key in self.JOKER_SOURCES:
+                lines.append(f'↳ المصدر: <code>{html.escape(getattr(self, self.JOKER_SOURCES[key]))}</code> · التنفيذ {"مفعّل" if self.svc_enabled.get(key) else "متوقف"}')
+                row.append({'text':'📥 المصدر', 'callback_data':f'chan:in:{key}'})
+            rows.append(row)
+        lines += ['', f'تداول: {"مفعّل" if self.is_running else "متوقف"} · الوسيط: {"متصل" if self.authenticated else "غير مصادق"} · Telethon: {"متصل" if self.telethon_connected else "غير متصل"}']
+        rows.append([{'text':'↩ الرئيسية', 'callback_data':'cmd_status'}])
+        return '\n'.join(lines), {'inline_keyboard': rows}
+
+    async def _handle_channel_input(self, text, forwarded):
+        mode, source = self._channel_input
+        try:
+            ref = self._channel_ref(forwarded.get('id') if forwarded and forwarded.get('type') == 'channel' else text, output=(mode=='out'))
+        except ValueError:
+            await self.send_admin('معرّف غير صالح. أرسل معرّف قناة يبدأ بـ -100 أو @اسم_القناة أو وجّه منشورًا منها.')
+            return
+        # For private sources the user session may have access even if the Bot API doesn't.
+        res = await self.tg_api('getChat', {'chat_id':ref}, req_timeout=5, retries=1)
+        if res and res.get('ok'):
+            chat = res.get('result', {})
+            if chat.get('type') != 'channel':
+                await self.send_admin('اختر قناة بث، لا مجموعة أو حسابًا شخصيًا.')
+                return
+            ref = str(chat['id'])
+        elif mode == 'out' or ref.startswith('@'):
+            await self.send_admin('تعذّر التحقق من القناة. أضف البوت للقناة؛ للمصدر الخاص عبر Telethon استخدم المعرّف الرقمي أو وجّه منشورًا منها.')
+            return
+        other_inputs = [getattr(self, attr) for k,attr in self.JOKER_SOURCES.items() if mode != 'in' or k != source]
+        other_inputs.extend([self.future_channel_id, self.sig_source_chat_id])
+        ref_key = self._normalize_chat_id_key(ref)
+        if (mode == 'in' and self._is_output_channel(ref)) or any(ref_key == self._normalize_chat_id_key(v) for v in other_inputs):
+            await self.send_admin('تتداخل القناة مع مصدر أو وجهة أخرى. اختر قناة منفصلة لكل مسار.')
+            return
+        if mode == 'out':
+            if any(k != source and self._normalize_chat_id_key(v) == ref_key for k,v in self.output_channels.items()):
+                await self.send_admin('قناة النشر مستخدمة لخدمة أخرى.')
+                return
+            test = await self.tg_api('sendMessage', {'chat_id':ref, 'text':'✅ اختبار النشر — ' + self.CHANNEL_LABELS[source]}, req_timeout=6, retries=1)
+            if not test or not test.get('ok'):
+                await self.send_admin('لم يصل اختبار النشر. أعطِ البوت صلاحية نشر الرسائل ثم أعد المحاولة.')
+                return
+        try:
+            self._commit_channel(mode, source, ref)
+        except OSError:
+            await self.send_admin('لم يُحفظ المعرّف: راجع صلاحية الكتابة في مجلد إعدادات القنوات.')
+            return
+        self.awaiting_input = self._channel_input = None
+        panel, keys = self._channels_panel()
+        note = 'تم الحفظ واجتاز النشر الاختبار.' if mode == 'out' else 'حُفظ المصدر؛ اختبر وصول منشور جديد. الحفظ لا يشغّل التداول.'
+        await self.send_admin(note + '\n\n' + panel, keys)
+
     def _is_output_channel(self, chat_id):
         channel = self._normalize_chat_id_key(chat_id)
         return bool(channel) and any(channel == self._normalize_chat_id_key(v) for v in self.output_channels.values())
@@ -2347,7 +2469,7 @@ class AboodControlBot:
                     [{"text": "↩ الخدمات", "callback_data": "compact_services"}]]
         else:
             rows = [[toggle_btn, {"text": "↻ تحديث", "callback_data": "cmd_status"}],
-                    [{"text": "🎛 الثغرات · دخول يدوي", "callback_data": "manual_open"}],
+                    [{"text": "🎛 دخول يدوي", "callback_data": "manual_open"}, {"text": "📡 قنوات النشر والمصادر", "callback_data": "channels_menu"}],
                     [{"text": "🧩 الخدمات", "callback_data": "compact_services"},
                      {"text": "⚙ الحساب والمخاطر", "callback_data": "compact_control"}],
                     [{"text": "📊 التقارير والمحلل", "callback_data": "compact_reports"},
@@ -4063,8 +4185,8 @@ class AboodControlBot:
             payload["reply_markup"] = reply_markup
         await self.tg_api("sendMessage", payload, req_timeout=15.0, retries=3)
 
-    async def send_channel(self, text: str, reply_to_message_id: int = None, *, source: str = 'CHESS') -> int | None:
-        destination = self.output_channels.get(source)
+    async def send_channel(self, text: str, reply_to_message_id: int = None, *, source: str = 'CHESS', destination=None) -> int | None:
+        destination = destination or self.output_channels.get(source)
         if not destination:
             log('CHANNEL_CONFIG', f'{source}: لا توجد قناة نشر صالحة؛ لا تحويل إلى قناة أخرى')
             return None
@@ -4096,14 +4218,16 @@ class AboodControlBot:
             kind, uid, text = await queue.get()
             try:
                 if kind == 'NEW':
-                    message_id = await self.send_channel(text, source=source)
+                    destination = self.output_channels.get(source)
+                    message_id = await self.send_channel(text, source=source, destination=destination)
                     if message_id is not None:
-                        parents[uid] = message_id
+                        parents[uid] = (destination, message_id)
                         if len(parents) > 4096:
                             parents.popitem(last=False)
                 elif kind == 'REPLY':
                     # If the parent could not be published, keep the result in this same service.
-                    await self.send_channel(text, reply_to_message_id=parents.get(uid), source=source)
+                    destination, parent = parents.get(uid, (None, None))
+                    await self.send_channel(text, reply_to_message_id=parent, source=source, destination=destination)
             except Exception as exc:
                 log('CH_WORKER_ERR', f'{source}: {type(exc).__name__}')
             finally:
@@ -4294,6 +4418,21 @@ class AboodControlBot:
                         await self._manual_callback(data, msg_id, cq['id'])
                         continue
                     self.manual_panel = None
+                    if data == 'channels_menu' or data.startswith('chan:'):
+                        self.awaiting_input = self._channel_input = None
+                        asyncio.create_task(self.tg_api('answerCallbackQuery', {'callback_query_id': cq['id']}, req_timeout=4, retries=1))
+                        if data == 'channels_menu':
+                            panel, keys = self._channels_panel()
+                            await self.tg_api('editMessageText', {'chat_id':ADMIN_CHAT_ID, 'message_id':msg_id, 'text':panel, 'parse_mode':'HTML', 'reply_markup':keys})
+                        else:
+                            mode, _, service = data[5:].partition(':')
+                            if (mode == 'out' and service in OUTPUT_CHANNEL_VARS) or (mode == 'in' and service in self.JOKER_SOURCES):
+                                self._channel_input = (mode, service)
+                                self.awaiting_input = 'CHANNEL_ROUTE'
+                                suffix = ' سيرسل البوت رسالة اختبار قبل الحفظ.' if mode == 'out' else ''
+                                await self.send_admin('أرسل القناة لـ ' + self.CHANNEL_LABELS[service] + ' (معرّف، @اسم أو منشور موجّه).' + suffix,
+                                    {'inline_keyboard': [[{'text':'إلغاء','callback_data':'channels_menu'}]]})
+                        continue
                     if data in ('prefs_menu','prefs_save','prefs_restore','prefs_restore_confirm'):
                         self.awaiting_input = None
                         asyncio.create_task(self.tg_api('answerCallbackQuery', {'callback_query_id': cq['id']}, retries=1))
@@ -5336,6 +5475,14 @@ class AboodControlBot:
                         continue
                     fwd_origin = msg.get("forward_origin") or {}
                     fwd_chat = msg.get("forward_from_chat") or (fwd_origin.get("chat") if fwd_origin.get("type") == "channel" else None)
+                    if self.awaiting_input == 'CHANNEL_ROUTE' and self._channel_input and text not in ('/start','/cancel'):
+                        await self._handle_channel_input(text, fwd_chat)
+                        continue
+                    if self.awaiting_input == 'CHANNEL_ROUTE' and text in ('/start','/cancel'):
+                        self.awaiting_input = self._channel_input = None
+                        panel, keys = self._channels_panel()
+                        await self.send_admin(panel, keys)
+                        continue
                     if self._is_matching_signal_source(fwd_chat) and self.awaiting_input != "SIG_SOURCE_CHAT":
                         origin_id = fwd_origin.get("message_id") or msg.get("forward_from_message_id")
                         if text and origin_id is not None:
@@ -8003,6 +8150,7 @@ class AboodControlBot:
     def _ingest_joker_post(self, text, chat_id, username, message_id, posted_at=None):
         if self._is_output_channel(chat_id):
             return
+        text = unicodedata.normalize('NFKC', text or '').translate(dict.fromkeys(map(ord, '\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff')))
         cid = self._normalize_chat_id_key(chat_id)
         user = str(username or "").strip().lstrip("@").casefold()
         for source, target, pending, parser, max_late in (
@@ -8033,13 +8181,12 @@ class AboodControlBot:
                 continue
             seconds_to_entry = item["entry_epoch_utc"] - now.timestamp()
             in_entry_window = -max_late <= seconds_to_entry <= 6 * 3600
-            if not in_entry_window and source == 'JOCKER1M_1M':
-                log("JOKER_TIME_SKIP", f"{source} | رسالة {message_id}: فرق {seconds_to_entry:+.1f} ث؛ خارج نافذة الدخول")
-                continue
+            if not in_entry_window:
+                log("JOKER_TIME_SKIP", f"{source} | رسالة {message_id}: فرق {seconds_to_entry:+.1f} ث؛ للنشر فقط")
             # A fresh channel post may still be forwarded even if its stated entry time has passed.
-            if source == "JOCKER15M" and item["is_otc"]:
-                log("JOKER_MARKET_SKIP", f"{source} | السوق الحقيقي فقط")
-                continue
+            market_allowed = not (source == 'JOCKER15M' and item['is_otc'])
+            if not market_allowed:
+                log('JOKER_MARKET_SKIP', f'{source} | السوق الحقيقي فقط؛ للنشر فقط')
             self._joker_accepted[key] = None
             if len(self._joker_accepted) > 1024:
                 self._joker_accepted.popitem(last=False)
@@ -8048,10 +8195,12 @@ class AboodControlBot:
                     f"⏰ <code>{item['entry_time_utc3_str']}</code> [UTC+3]\n"
                     f"🎯 {item['direction'].upper()} | Expiry {item['duration_label']}")
             enabled = self.svc_enabled.get(source, False)
-            trade_queued = self.is_running and enabled and in_entry_window
+            trade_queued = self.is_running and enabled and in_entry_window and market_allowed
             if source in ("JOCKER15M", "JOCKER1M_1M"):
                 if not in_entry_window:
                     card += "\n⚠️ للنشر فقط: توقيت الإشارة خارج نافذة تنفيذ الدخول."
+                elif not market_allowed:
+                    card += '\n⚠️ للنشر فقط: هذه الخدمة تنفّذ في السوق العادي، لا OTC.'
                 elif not enabled or not self.is_running:
                     card += "\nℹ️ للنشر فقط: الخدمة أو التداول متوقف."
                 else:
@@ -8111,7 +8260,7 @@ class AboodControlBot:
                         if not txt:
                             return
                         # Route known numeric channels before any network-dependent metadata lookup.
-                        if self._is_output_channel(event.chat_id):
+                        if not event.is_channel or self._is_output_channel(event.chat_id):
                             return
                         self._ingest_joker_post(txt, event.chat_id, None, event.id, event.message.date)
                         chat = event.chat
