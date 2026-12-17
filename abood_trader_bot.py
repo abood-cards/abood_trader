@@ -995,9 +995,8 @@ class AboodControlBot:
         self._future_history_refresh = asyncio.Event()
         self._future_next_prune = 0.0
         self._joker_accepted = OrderedDict()
-        self._joker_relay_waiting = {}
-        self._joker_run = 0
-        self._joker_live_since = None
+        self._joker_listener_since = time.time()
+        self._joker_publish_status = {}
         self._seen_order_ids = OrderedDict()
         self._next_order_request_id = 0
         self._connection_auth_frame = None
@@ -2176,7 +2175,8 @@ class AboodControlBot:
             row = [{'text': f'📤 {label}', 'callback_data': f'chan:out:{key}'}]
             if key in self.JOKER_SOURCES:
                 lines.append(f'↳ المصدر: <code>{html.escape(getattr(self, self.JOKER_SOURCES[key]))}</code> · التنفيذ {"مفعّل" if self.svc_enabled.get(key) else "متوقف"}')
-                lines.append('↳ آخر استقبال: ' + html.escape(self._joker_status.get(key, 'لا يوجد منذ بدء العملية')))
+                lines.append('↳ آخر إشارة: ' + html.escape(self._joker_status.get(key, 'لا يوجد منذ بدء العملية')))
+                lines.append('↳ النشر: ' + html.escape(self._joker_publish_status.get(key, 'لا يوجد تأكيد بعد')))
                 row.append({'text':'📥 المصدر', 'callback_data':f'chan:in:{key}'})
                 row.append({'text':'⏸ إيقاف' if self.svc_enabled.get(key) else '▶ تفعيل', 'callback_data':f'chanflip:{key}'})
             rows.append(row)
@@ -2260,7 +2260,6 @@ class AboodControlBot:
     def full_reset_to_scanning(self, reason: str):
         if not self.is_running:
             self.manual_pending.clear()
-            self._joker_relay_waiting.clear()
         log("MODE", f"إعادة ضبط كاملة والعودة للمسح ({reason})")
         self.mode = "SCANNING"
         self.locked_candidates.clear()
@@ -4232,7 +4231,7 @@ class AboodControlBot:
             payload["reply_markup"] = reply_markup
         await self.tg_api("sendMessage", payload, req_timeout=15.0, retries=3)
 
-    async def send_channel(self, text: str, reply_to_message_id: int = None, *, source: str = 'CHESS', destination=None, relay=False) -> int | None:
+    async def send_channel(self, text: str, reply_to_message_id: int = None, *, source: str = 'CHESS', destination=None) -> int | None:
         destination = destination or self.output_channels.get(source)
         if not destination:
             log('CHANNEL_CONFIG', f'{source}: لا توجد قناة نشر صالحة؛ لا تحويل إلى قناة أخرى')
@@ -4247,13 +4246,10 @@ class AboodControlBot:
             payload["reply_to_message_id"] = reply_to_message_id
             payload["allow_sending_without_reply"] = True
 
-        res = await self.tg_api("sendMessage", payload, req_timeout=5.0 if relay else 15.0, retries=1 if relay else 3)
+        res = await self.tg_api("sendMessage", payload, req_timeout=5.0 if source in self.JOKER_SOURCES else 15.0, retries=1 if source in self.JOKER_SOURCES else 3)
         if res and res.get("ok"):
             result = res.get('result') or {}
             msg_id = result.get('message_id')
-            if relay and (type(msg_id) is not int or msg_id <= 0 or str(result.get('chat', {}).get('id')) != str(destination)):
-                log('JOKER_RELAY_INVALID_ACK', source)
-                return None
             log("CHANNEL", f"تم نشر الرسالة في القناة بنجاح ✅ (msg_id={msg_id}, reply_to={reply_to_message_id})")
             return msg_id
         else:
@@ -4270,25 +4266,18 @@ class AboodControlBot:
             try:
                 if kind == 'NEW':
                     destination = self.output_channels.get(source)
-                    relay = self._joker_relay_waiting.get(uid)
-                    if source in self.JOKER_SOURCES and relay is None:
-                        continue
-                    if relay and (relay[0] != self._joker_run or relay[1] != getattr(self, self.JOKER_SOURCES[source]) or relay[2] != destination):
-                        self._joker_relay_waiting.pop(uid, None)
-                        continue
-                    message_id = await self.send_channel(text, source=source, destination=destination, relay=True) if relay else await self.send_channel(text, source=source, destination=destination)
+                    message_id = await self.send_channel(text, source=source, destination=destination)
+                    if source in self.JOKER_SOURCES:
+                        self._joker_publish_status[source] = f'نُشرت · #{message_id}' if message_id else 'فشل النشر؛ راجع المعرّف والصلاحيات'
                     if message_id is not None:
                         parents[uid] = (destination, message_id)
                         if len(parents) > 4096:
                             parents.popitem(last=False)
-                    if relay:
-                        self._joker_relay_ack(uid, destination, message_id)
                 elif kind == 'REPLY':
                     # If the parent could not be published, keep the result in this same service.
                     destination, parent = parents.get(uid, (None, None))
                     await self.send_channel(text, reply_to_message_id=parent, source=source, destination=destination)
             except Exception as exc:
-                self._joker_relay_waiting.pop(uid, None)
                 log('CH_WORKER_ERR', f'{source}: {type(exc).__name__}')
             finally:
                 queue.task_done()
@@ -4935,10 +4924,6 @@ class AboodControlBot:
                         if not self.authenticated or self._connection_auth_frame != self.auth_frame:
                             await self.send_admin("⚠️ لم تتم مصادقة حساب التداول بعد. تحقّق من الجلسة والحساب المختار.")
                             continue
-                        if not self.is_running:
-                            self._joker_run += 1
-                            self._joker_live_since = time.time()
-                            self._joker_relay_waiting.clear()
                         self.is_running = True
                         self.ui_screen = "GENERAL"
                         self.awaiting_input = None
@@ -8227,7 +8212,7 @@ class AboodControlBot:
         return s
 
     def _ingest_joker_post(self, text, chat_id, username, message_id, posted_at=None):
-        if self._is_output_channel(chat_id) or not self.is_running or self._joker_live_since is None or posted_at is None:
+        if self._is_output_channel(chat_id) or posted_at is None:
             return
         try:
             posted = posted_at.timestamp() if isinstance(posted_at, datetime) else float(posted_at)
@@ -8235,7 +8220,7 @@ class AboodControlBot:
             return
         # Telegram timestamps have second precision. Never scan source history or replay earlier posts.
         now = datetime.now(TZ_UTC3)
-        if not math.floor(self._joker_live_since) <= posted <= now.timestamp() + 5:
+        if not math.floor(self._joker_listener_since) <= posted <= now.timestamp() + 5:
             return
         text = unicodedata.normalize('NFKC', text or '').translate(dict.fromkeys(map(ord, '\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff')))
         cid = self._normalize_chat_id_key(chat_id)
@@ -8254,9 +8239,9 @@ class AboodControlBot:
                 clock = TZ_UTC3
                 log('JOKER_CLOCK_CONFIG', f'{source}: استخدام UTC+3')
             reference = datetime.fromtimestamp(posted, clock)
-            item = parser(text, reference, structured_only=True) if short else parser(text, reference)
+            item = parser(text, reference)
             if not item:
-                self._joker_status[source] = 'وصل منشور؛ ليس بطاقة دخول صالحة'
+                log('JOKER_PARSE_SKIP', f'{source} | #{message_id}')
                 continue
             self._joker_accepted[key] = None
             if len(self._joker_accepted) > 4096:
@@ -8267,11 +8252,16 @@ class AboodControlBot:
                     f"🏛 <code>{html.escape(item['raw_pair'])}</code>\n"
                     f"⏰ <code>{item['entry_time_utc3_str']}</code> [UTC+3]\n"
                     f"🎯 {item['direction'].upper()} | Expiry {item['duration_label']}\n"
-                    + (f'ℹ️ للنشر فقط: {note}' if note else '🕒 تُجدول بعد تأكيد النشر.'))
+                    + (f'ℹ️ للنشر فقط: {note}' if note else '🕒 مجدولة لوقت الإشارة.'))
             uid = self.enqueue_new_signal(card, source=source)
-            self._joker_relay_waiting[uid] = (self._joker_run, target, self.output_channels.get(source), item, bool(note))
-            self._joker_status[source] = 'وصلت البطاقة؛ بانتظار تأكيد النشر'
-            log('JOKER_RELAY', f'{source} | رسالة المصدر {message_id}')
+            if not note:
+                item['signal_uid'] = uid
+                queue = self.jocker1m_pending_queue if short else self.jocker_pending_queue
+                queue.append(item)
+                queue.sort(key=lambda x: x['entry_epoch_utc'])
+                self.refresh_mode_state()
+            self._joker_status[source] = f"#{message_id} · {item['entry_time_utc3_str']} · " + (note or 'جُدولت')
+            log('JOKER_INTAKE', f'{source} | {self._joker_status[source]}')
 
     def _joker_relay_block(self, source, item):
         delta = item['entry_epoch_utc'] - time.time()
@@ -8285,37 +8275,6 @@ class AboodControlBot:
         if not self.is_running:
             return 'التداول متوقف.'
         return None
-
-    def _joker_relay_ack(self, uid, destination, message_id):
-        relay = self._joker_relay_waiting.pop(uid, None)
-        if not relay:
-            return
-        source = uid[0]
-        run, target, expected_destination, item, publish_only = relay
-        if not destination or message_id is None:
-            self._joker_status[source] = 'فشل تأكيد النشر؛ لا تنفيذ'
-            log('JOKER_RELAY_NO_ACK', source)
-            return
-        if (run != self._joker_run or not self.is_running or target != getattr(self, self.JOKER_SOURCES[source])
-                or destination != expected_destination or destination != self.output_channels.get(source)):
-            self._joker_status[source] = 'نُشرت؛ لم تُجدول بعد تغيير الحالة أو القناة'
-            return
-        if publish_only:
-            self._joker_status[source] = 'نُشرت للنشر فقط'
-            return
-        reason = self._joker_relay_block(source, item)
-        if reason:
-            self._joker_status[source] = 'نُشرت دون تنفيذ: ' + reason
-            self.enqueue_signal_reply(uid, '⚠️ لم تُجدول الصفقة بعد النشر: ' + reason)
-            return
-        item['signal_uid'] = uid
-        item['relay_message_id'] = message_id
-        queue = self.jocker1m_pending_queue if source == 'JOCKER1M_1M' else self.jocker_pending_queue
-        queue.append(item)
-        queue.sort(key=lambda x: x['entry_epoch_utc'])
-        self.refresh_mode_state()
-        self._joker_status[source] = 'نُشرت وجُدولت ' + item['entry_time_utc3_str']
-        log('JOKER_RELAY_ACK', f'{source} | رسالة قناة النشر {message_id}')
 
     async def _refresh_service_channel_name(self, client, svc_key: str, raw_chat_id: str):
         if not client or not raw_chat_id:
