@@ -503,6 +503,24 @@ def _parse_joker_signal(text: str, now_utc3: datetime, duration: int) -> dict | 
 
 
 def parse_jocker1m_signal(text: str, now_utc3: datetime) -> dict | None:
+    # Prefer a complete structured entry card. Footer statistics are not part of the signal.
+    lines = _card_lines(text)
+    start = 1 if lines and re.fullmatch(r'[^\w]*JOKER(?:\s+TRADING)?(?:\s+(?:BOT|VIP|1\s*M))*[^\w]*', lines[0], re.I) else 0
+    if len(lines) >= start + 4:
+        a, b, c, d = map(_card_field, lines[start:start+4])
+        for clock, duration, direction in ((b, c, d), (c, d, b)):
+            item = _signal_from_fields(a, clock, duration, direction, now_utc3)
+            if item and item['duration_sec'] == 60:
+                delta = item['entry_epoch_utc'] - now_utc3.timestamp()
+                if delta < -14 * 3600:
+                    item['entry_epoch_utc'] += 86400
+                elif delta > 14 * 3600:
+                    item['entry_epoch_utc'] -= 86400
+                return item
+    if re.search(r'^\s*(?:[✅✔❌✖]|LOSS\b|WIN\b|PROFIT\b|DRAW\b|RESULTS?\b)', text or '', re.I | re.M):
+        return None
+    if any(int(v) != 1 for v in re.findall(r'(?<![\w:])([0-9]{1,2})\s*(?:MINUTOS?|MINUTES?|MINS?|M)\b', text or '', re.I)):
+        return None
     return _parse_joker_signal(text, now_utc3, 60)
 
 
@@ -785,6 +803,8 @@ class AboodControlBot:
         self.manual_panel = None
         self.manual_amount_context = None
         self.manual_pending = {}
+        self._manual_tick_wall = {}
+        self._manual_panel_refresh = None
         self.exploit_mtg_steps = 1
         self.exploit_mtg_multiplier = 2.0
         self.exploit_entry_delay = 0.0
@@ -3552,9 +3572,11 @@ class AboodControlBot:
         )
 
     MANUAL_MINUTES = (1, 2, 3, 4, 5, 10, 15)
+    JOKER1M_LATE_WINDOW = 8.0
 
     def _manual_market_pairs(self):
-        return sorted(a for a in self.open_assets if self._is_manual_fx(a))
+        return sorted((a for a in self.open_assets if self._is_manual_fx(a)),
+                      key=lambda a: (-self.payouts.get(a, -1), a))
 
     @staticmethod
     def _is_manual_fx(asset):
@@ -3576,7 +3598,7 @@ class AboodControlBot:
             except (TypeError, ValueError):
                 return default
         return (self._manual_amount(), int(bounded('payout', self.svc_min_payout.get('EXPLOITS', 85), 0, 100)),
-                int(bounded('slots', max(1, self.max_concurrent_trades), 1, 100)),
+                int(bounded('slots', 1, 1, 100)),
                 bounded('delay', 0.0, 0, 30), bool(cfg.get('filter', self.svc_payout_filter_enabled.get('EXPLOITS', True))))
 
     def _manual_error(self, asset, context, *, reserve=False):
@@ -3592,18 +3614,14 @@ class AboodControlBot:
         if self.limits_enabled and self.account_balance is None:
             return 'انتظر ظهور الرصيد لتطبيق حدود التداول.'
         queued = len(self.manual_pending) if reserve else 0
-        #if len(self.active_trades) + queued >= self.max_concurrent_trades:
-            #return 'وصلت إلى الحد العام للصفقات المتزامنة.'
         active = [t for t in self.active_trades if t.get('source') == 'EXPLOITS']
         if len(active) + queued >= slots:
             return 'وصلت إلى الحد الخاص بالصفقات اليدوية.'
-        #if any(t['asset'] == asset for t in active) or (reserve and asset in self.manual_pending.values()):
-            #return 'يوجد أمر يدوي نشط أو مؤجل على هذا الزوج.'
         return None
 
-    def _manual_view(self, msg_id, *, asset=None, minutes=None, note='', token=None, screen='trade'):
+    def _manual_view(self, msg_id, *, asset=None, minutes=None, note='', token=None, screen='trade', order_token=None):
         token = token or secrets.token_hex(5)
-        order_token = secrets.token_hex(4)
+        order_token = order_token or secrets.token_hex(4)
         pairs = self._manual_market_pairs()
         asset = asset if asset in pairs else None
         config = self._manual_config()
@@ -3616,9 +3634,9 @@ class AboodControlBot:
             text = (f"🎛 <b>الثغرات · الإعدادات</b>\n\n"
                     f"مبلغ ثابت: <b>${amount:g}</b> · تأخير: <b>{delay:g} ث</b>\n"
                     f"فلتر العائد: <b>{'مفعّل' if filtered else 'متوقف'}</b> · الحد: <b>{payout}%</b>\n"
-                    f"حد اليدوي: <b>{slots}</b> · سقف البوت: <b>{self.max_concurrent_trades}</b>\n"
+                    f"حد اليدوي: <b>{slots}</b>\n"
                     f"الأوامر بانتظار الإرسال: <b>{len(self.manual_pending)}</b>\n\n"
-                    "الإعدادات تُحفظ للحساب النشط. لا تدبيل. لا يتجاوز اليدوي سقف البوت العام.")
+                    "الإعدادات تُحفظ للحساب النشط. الحد مستقل عن خدمات البوت الأخرى. لا تدبيل.")
             if note:
                 text += '\n\n' + html.escape(note)
             rows = [[btn('▶ لوحة الدخول', 'trade')],
@@ -3629,7 +3647,10 @@ class AboodControlBot:
                 rows.append([btn(f'✕ إلغاء المؤجلة ({len(self.manual_pending)})', 'cancel')])
             rows.append([{'text': '↩ الرئيسية', 'callback_data': 'cmd_status'}])
             return text, {'inline_keyboard': rows}
-        rows = [[btn(('✓ ' if pair == asset else '') + pair, f'a{pair}') for pair in pairs[i:i+4]] for i in range(0, len(pairs), 4)]
+        def pair_label(pair):
+            rate = f'{self.payouts[pair]:g}%' if pair in self.payouts else '—'
+            return ('✓ ' if pair == asset else '') + f'{pair} · {rate}'
+        rows = [[btn(pair_label(pair), f'a{pair}') for pair in pairs[i:i+3]] for i in range(0, len(pairs), 3)]
         for group in (self.MANUAL_MINUTES[:4], self.MANUAL_MINUTES[4:]):
             rows.append([btn(('✓ ' if m == minutes else '') + f'{m} د', f't{m}') for m in group])
         if asset and minutes:
@@ -3647,6 +3668,15 @@ class AboodControlBot:
             text += f' · العائد: ≥ {payout}%'
         if not pairs:
             text += '\n\nلا توجد أزواج عملات مفتوحة في بيانات المنصة الآن.'
+        active = [t for t in self.active_trades if t.get('source') == 'EXPLOITS']
+        if active or self.manual_pending:
+            text += f'\n\n<b>اليدوي | نشطة {sum(bool(t.get("order_confirmed")) for t in active)} · بانتظار التأكيد {sum(not t.get("order_confirmed") for t in active)} · مؤجلة {len(self.manual_pending)}</b>'
+            for t in active[-12:]:
+                clock = self._manual_clock(t['entry_wall'])
+                state = 'نشطة' if t.get('order_confirmed') else 'بانتظار التأكيد'
+                text += f"\n<code>{html.escape(t['asset'])}</code> · {t['direction'].upper()} · {t['duration_sec']//60} د · {clock} · {state}"
+            if len(active) > 12:
+                text += f'\n+ {len(active)-12} أخرى'
         if note:
             text += '\n\n' + html.escape(note)
         return text, {'inline_keyboard': rows}
@@ -3692,7 +3722,7 @@ class AboodControlBot:
             return
         prompts = {'amount': 'المبلغ الثابت بالدولار، من 1 وبحد أقصى منزلتان عشريتان (مثال: 2.50)',
                    'payout': 'أقل عائد، عدد صحيح من 0 إلى 100 (مثال: 85)',
-                   'slots': 'الحد اليدوي للصفقات، عدد صحيح من 1 إلى 100 (مع احترام حد البوت العام)',
+                   'slots': 'الحد المستقل للصفقات اليدوية، عدد صحيح من 1 إلى 100',
                    'delay': 'زمن الانتظار من 0 إلى 30 ثانية (مثال: 0.25 أو 3؛ صفر للإرسال الفوري)'}
         if action in prompts:
             self.manual_amount_context = (msg_id, panel['context'], asset, minutes, action)
@@ -6210,6 +6240,7 @@ class AboodControlBot:
         self.server_hour_shift = round(raw_diff / 3600.0) * 3600.0
 
         self.latest_prices[asset] = price
+        self._manual_tick_wall[asset] = ts - self.server_hour_shift
 
         minute_ts = (int(ts) // 60) * 60
         bucket = self.candles[asset].get(minute_ts)
@@ -6382,7 +6413,8 @@ class AboodControlBot:
         self._next_order_request_id = req_id
         is_demo_flag = 1 if self.is_demo_mode else 0
 
-        if not manual:
+        short_joker = trade_source == "JOCKER1M_1M"
+        if not (manual or short_joker):
             await self.ensure_subscribed(asset)
         if ws is not self.ws or not self.is_running or not self.authenticated or self._connection_auth_frame != self.auth_frame:
             log("ORDER_SKIP", f"{trade_source} | {asset}: تغيّر الاتصال أو الحساب أثناء الاشتراك")
@@ -6416,6 +6448,7 @@ class AboodControlBot:
             signal_uid = self.enqueue_new_signal(cont_msg)
         trade_obj = {
             "trade_id": self.trade_seq,
+            "entry_wall": time.time(),
             "request_id": req_id,
             "order_confirmed": False,
             "initial_order": p_idx == 0 and not is_draw_retry,
@@ -6457,7 +6490,7 @@ class AboodControlBot:
             if not manual:
                 self.enqueue_signal_reply(signal_uid, "⚠️ تعذّر التحقق من إرسال الأمر. راجع سجل المنصة؛ لن يُعاد الإرسال تلقائيًا.")
             return False
-        if manual:
+        if manual or short_joker:
             asyncio.create_task(self.ensure_subscribed(asset))
         log("ORDER_SENT", f"{trade_source} | {asset} | الطلب {req_id} بانتظار تأكيد المنصة")
         return True
@@ -6473,6 +6506,63 @@ class AboodControlBot:
         else:
             return None
         return candidates[0] if len(candidates) == 1 else None
+
+    @staticmethod
+    def _manual_clock(epoch):
+        return datetime.fromtimestamp(epoch, TZ_UTC3).strftime('%H:%M:%S')
+
+    def _manual_open_card(self, trade, data):
+        # Prefer the broker timestamp only when it is close to the order's send time.
+        broker_time = None
+        for key in ('openTimestamp', 'openTime', 'open_timestamp'):
+            try:
+                candidate = normalize_ts(data.get(key))
+                if abs(candidate - trade['entry_wall']) <= 30:
+                    broker_time = candidate
+                    break
+            except (TypeError, ValueError, OverflowError):
+                pass
+        if broker_time is not None:
+            trade['entry_wall'] = broker_time
+        trade['close_ts'] = trade['entry_wall'] + self.server_hour_shift + trade['duration_sec']
+        dot = '🟢' if trade['direction'] == 'call' else '🔴'
+        pair = html.escape(trade['asset'])
+        card = (f"📊 <code>{pair}</code>\n{dot} <b>{trade['direction'].upper()}</b>\n"
+                f"🕒 <code>{self._manual_clock(trade['entry_wall'])}</code> [UTC+3]\n"
+                f"⌛ <b>{trade['duration_sec']//60} دقيقة</b>\n"
+                f"<i>{'وقت فتح المنصة' if broker_time is not None else 'وقت إرسال الأمر'} · {'Demo' if self.is_demo_mode else 'Live'}</i>")
+        trade['signal_uid'] = self.enqueue_new_signal(card)
+
+    def _manual_close_card(self, trade, result=None):
+        uid = trade.get('signal_uid')
+        if uid is None:
+            log('MANUAL_UNCONFIRMED', trade['asset'])
+            return
+        if result is None:
+            close_epoch = trade['entry_wall'] + trade['duration_sec']
+            stamp = self._manual_tick_wall.get(trade['asset'], 0)
+            price = self.latest_prices.get(trade['asset'])
+            result = self.evaluate_trade_result(trade) if trade.get('price_confirmed') and price is not None and math.isfinite(price) and abs(stamp - close_epoch) <= 3 else 'UNKNOWN'
+            label = 'تقديرية من سعر السوق' if result != 'UNKNOWN' else 'غير متاحة؛ لم يصل إغلاق مطابق ولا سعر حديث'
+        else:
+            label = 'مؤكدة من المنصة' if result != 'UNKNOWN' else 'وصل الإغلاق، لكن بيان النتيجة لم يكن حاسمًا'
+        if result in ('WIN', 'LOSS'):
+            self.record_trade_outcome(trade['asset'], result == 'WIN', 1, trade_source='EXPLOITS')
+        badge = {'WIN': '✅ WIN', 'LOSS': '❌ LOSS', 'DRAW': '➖ DRAW', 'UNKNOWN': '⚪ غير مؤكدة'}[result]
+        self.enqueue_signal_reply(uid, f"<b>{badge}</b> · <code>{html.escape(trade['asset'])}</code>\n{label}")
+
+    def _manual_schedule_panel_refresh(self):
+        if not self.manual_panel or self.manual_panel['screen'] != 'trade':
+            return
+        if self._manual_panel_refresh and not self._manual_panel_refresh.done():
+            return
+        async def refresh():
+            await asyncio.sleep(0.5)
+            p = self.manual_panel
+            if p and p['screen'] == 'trade' and p['context'] == self._manual_context():
+                await self._show_manual(p['msg_id'], asset=p['asset'], minutes=p['minutes'], token=p['token'],
+                                        order_token=p['order_token'], screen='trade')
+        self._manual_panel_refresh = asyncio.create_task(refresh())
 
     def evaluate_trade_result(self, trade: dict) -> str:
         asset = trade["asset"]
@@ -6588,7 +6678,7 @@ class AboodControlBot:
 
             deadlines = []
             if self.active_trades:
-                deadlines.append(min((t["close_ts"] - self.entry_lead_seconds) - server_now for t in self.active_trades))
+                deadlines.append(min(t["close_ts"] + (2.0 if t.get("source") == "EXPLOITS" else -self.entry_lead_seconds) - server_now for t in self.active_trades))
             if self.locked_candidates and self.svc_enabled.get("CHESS", False):
                 earliest_minute = min(c["target_minute"] for c in self.locked_candidates)
                 deadlines.append((earliest_minute + 60.0 + SERVER_CLOCK_OFFSET - self.entry_lead_seconds) - server_now)
@@ -6599,7 +6689,8 @@ class AboodControlBot:
                 earliest_fut = min(f["entry_epoch_utc"] + self.future_entry_delay for f in self.future_pending_queue)
                 deadlines.append(earliest_fut - now_utc)
             if self.jocker1m_pending_queue and self.svc_enabled.get("JOCKER1M_1M"):
-                deadlines.append(min(j["entry_epoch_utc"] for j in self.jocker1m_pending_queue) + self.jocker1m_entry_delay - now_utc)
+                deadlines.append(min(min(max(j["entry_epoch_utc"] + self.jocker1m_entry_delay, j.get("_next_attempt", 0)),
+                                         j["entry_epoch_utc"] + self.JOKER1M_LATE_WINDOW + .01) for j in self.jocker1m_pending_queue) - now_utc)
             if self.jocker_pending_queue and self.svc_enabled.get("JOCKER15M"):
                 deadlines.append(min(j["entry_epoch_utc"] for j in self.jocker_pending_queue) + self.jocker_entry_delay - now_utc)
             if not deadlines:
@@ -6613,11 +6704,35 @@ class AboodControlBot:
                 await asyncio.sleep(0.0005)
                 continue
 
+            if self.jocker1m_pending_queue and self.svc_enabled.get('JOCKER1M_1M'):
+                for item in self.jocker1m_pending_queue[:]:
+                    now = time.time()
+                    epoch = item['entry_epoch_utc']
+                    uid = item.get('signal_uid')
+                    if now - epoch > self.JOKER1M_LATE_WINDOW:
+                        self.jocker1m_pending_queue.remove(item)
+                        log('JOKER1M_LATE', f"{item['po_symbol']} | تأخر {now - epoch:.1f} ث")
+                        self.enqueue_signal_reply(uid, '⚠️ لم يُرسل أمر 1M: انتهت نافذة الدخول.')
+                        continue
+                    if now < epoch + self.jocker1m_entry_delay or now < item.get('_next_attempt', 0):
+                        continue
+                    if not self.ws or not self.authenticated or self._connection_auth_frame != self.auth_frame:
+                        item['_next_attempt'] = now + 0.1
+                        continue
+                    asset = item['po_symbol']
+                    if self.open_assets and asset not in self.open_assets:
+                        self.jocker1m_pending_queue.remove(item)
+                        self.enqueue_signal_reply(uid, '⚠️ لم يُرسل أمر 1M: السوق المحدد في الإشارة غير متاح.')
+                        continue
+                    self.jocker1m_pending_queue.remove(item)
+                    await self.open_trade(asset, item['direction'], 0, 0, 0, uid,
+                                          trade_source='JOCKER1M_1M', duration_sec=60)
+
             # ========================================================
             # 1) فحص الصفقات النشطة التي حان إغلاقها الآن (للشطرنج وقناة الإشارات)
             # ========================================================
             if self.active_trades:
-                due_trades = [t for t in self.active_trades if (t["close_ts"] - server_now) <= self.entry_lead_seconds]
+                due_trades = [t for t in self.active_trades if (t["close_ts"] - server_now) <= (-2.0 if t.get("source") == "EXPLOITS" else self.entry_lead_seconds)]
 
                 for trade in due_trades:
                     if not self.is_running:
@@ -6638,10 +6753,8 @@ class AboodControlBot:
                     t_dur = int(trade.get("duration_sec", TRADE_DURATION))
 
                     if t_source == 'EXPLOITS':
-                        result = self.evaluate_trade_result(trade) if trade.get('order_confirmed') and trade.get('price_confirmed') else 'UNKNOWN'
-                        if result in ('WIN', 'LOSS'):
-                            self.record_trade_outcome(sig_sym, result == 'WIN', 1, trade_source=t_source)
-                        asyncio.create_task(self.send_admin(f"⏱ <code>{html.escape(asset)}</code> | نتيجة تقديرية: <b>{result}</b>. راجع سجل المنصة للنتيجة النهائية. لم يُرسل أمر متابعة."))
+                        self._manual_close_card(trade)
+                        self._manual_schedule_panel_refresh()
                         continue
                     if not trade.get("order_confirmed") or not trade.get("price_confirmed"):
                         log("ORDER_UNCONFIRMED", f"{t_source} | {asset}: لا تأكيد مطابق؛ لا إعادة ولا تدبيل")
@@ -6933,48 +7046,6 @@ class AboodControlBot:
                     )
                 self.refresh_mode_state()
 
-            if self.jocker1m_pending_queue and self.is_running and self.svc_enabled.get("JOCKER1M_1M", False):
-                due_j1ms = [j for j in self.jocker1m_pending_queue if now_utc >= (j["entry_epoch_utc"] + self.jocker1m_entry_delay)]
-                for j1_item in due_j1ms:
-                    if j1_item in self.jocker1m_pending_queue:
-                        self.jocker1m_pending_queue.remove(j1_item)
-                    if not self.is_running or self.check_and_enforce_limits():
-                        break
-                    if (time.time() - j1_item["entry_epoch_utc"]) > 5.0:
-                        log("JOCKER1M_LATE", f"تجاهل إشارة Jocker1M متأخرة: {j1_item.get('raw_pair')} ({j1_item['entry_time_utc3_str']}")
-                        continue
-                    asset_1m = j1_item["po_symbol"]
-                    if self.open_assets and asset_1m not in self.open_assets:
-                        self.enqueue_signal_reply(j1_item.get("signal_uid"), "⚠️ لم يُرسل الأمر: السوق المحدد في الإشارة غير متاح.")
-                        continue
-                    sig_sym_1m = self.format_signal_symbol(asset_1m)
-                    dir_line_1m = "┃ 🔴 <b>PUT DOWN 📉</b>" if j1_item["direction"] == "put" else "┃ 🟢 <b>CALL UP 📈</b>"
-                    j1_card = (
-                        "╭━━━[ 🛡 عبود تريدينج ]━╮\n"
-                        "┃ 🃏 <b>Jocker1M (1M)</b>\n"
-                        f"┃ 🏛 <code>{sig_sym_1m}</code>\n"
-                        f"┃ ⏰ Entry  <code>{j1_item['entry_time_utc3_str']}</code> [UTC+3]\n"
-                        "┃ ⏱ Expiry  M1\n"
-                        f"{dir_line_1m}\n"
-                        "╰━━━━━━━━━━━━━━━╯"
-                    )
-                    posted_uid_1m = j1_item.get("signal_uid") or self.enqueue_new_signal(j1_card)
-                    now_srv_now = self.get_server_now()
-                    exact_candle_1m = (int(now_srv_now // 60) * 60)
-                    log("JOCKER1M_EXEC", f"🃏 تنفيذ إشارة Jocker1M على {sig_sym_1m} ({j1_item['direction'].upper()}) الساعة {j1_item['entry_time_utc3_str']} | بمبلغ ${self.get_current_entry_base(source='JOCKER1M_1M'):g}")
-                    await self.open_trade(
-                        asset_1m,
-                        j1_item["direction"],
-                        g_idx=0,
-                        p_idx=0,
-                        trade_minute=exact_candle_1m,
-                        signal_uid=posted_uid_1m,
-                        cycle_base=self.get_current_entry_base(source="JOCKER1M_1M"),
-                        trade_source="JOCKER1M_1M",
-                        duration_sec=60
-                    )
-                self.refresh_mode_state()
-
             # ========================================================
             # 2.9) تنفيذ إشارات قناة Jocker15M (السوق الحقيقي EURUSD فقط — منع OTC وإبلاغ أخطاء المنصة)
             # ========================================================
@@ -7045,7 +7116,7 @@ class AboodControlBot:
                     future_candidates = [c for c in self.locked_candidates if c["target_minute"] > earliest_minute]
 
                     selected_to_enter = []
-                    max_to_open = max(0, min(self.max_concurrent_trades - len(self.active_trades), self.max_locked_pairs))
+                    max_to_open = max(0, min(self.max_concurrent_trades - sum(t.get("source") != "EXPLOITS" for t in self.active_trades), self.max_locked_pairs))
 
                     if self.martingale_enabled and self.pending_martingale_steps:
                         planned_step = self.pending_martingale_steps[0][0]
@@ -7395,6 +7466,29 @@ class AboodControlBot:
                 self.update_balance_and_peak(new_bal)
             return
 
+        if event_name == 'successcloseOrder' and isinstance(data, dict):
+            closed = data.get('deals') or [data]
+            if not isinstance(closed, list):
+                return
+            for deal in closed:
+                if not isinstance(deal, dict) or deal.get('id') is None:
+                    continue
+                order_id = str(deal['id'])
+                trade = next((t for t in self.active_trades if t.get('source') == 'EXPLOITS' and t.get('broker_order_id') == order_id), None)
+                if trade is None:
+                    continue
+                try:
+                    profit = float(deal['profit'])
+                    if not math.isfinite(profit):
+                        continue
+                except (KeyError, TypeError, ValueError):
+                    continue
+                self.active_trades.remove(trade)
+                self._manual_close_card(trade, 'WIN' if profit > 0 else 'LOSS' if profit < 0 else 'UNKNOWN')
+                self.refresh_mode_state()
+                self._manual_schedule_panel_refresh()
+            return
+
         if event_name == "successopenOrder" and isinstance(data, dict):
             order_id = data.get("id")
             order_key = str(order_id) if order_id is not None else None
@@ -7424,7 +7518,9 @@ class AboodControlBot:
                 self.current_cycle_spent += amount
             self._save_bot_state()
             if source == 'EXPLOITS':
-                asyncio.create_task(self.send_admin(f"✅ أكّدت المنصة الدخول اليدوي | <code>{html.escape(trade['asset'])}</code> · {trade['direction'].upper()} · {trade['duration_sec']//60} د · ${amount:g}"))
+                trade['broker_order_id'] = order_key
+                self._manual_open_card(trade, data)
+                self._manual_schedule_panel_refresh()
             elif trade["initial_order"]:
                 self.enqueue_signal_reply(trade["signal_uid"], f"✅ <b>المنصة أكّدت الدخول</b> | <code>{html.escape(trade['asset'])}</code>")
             log("ORDER_OK", f"{source} | {trade['asset']} | الطلب {trade['request_id']}")
@@ -7441,7 +7537,10 @@ class AboodControlBot:
             card = f"❌ <b>رفضت المنصة أمرًا</b> | <code>{html.escape(symbol)}</code> | رمز: <code>{safe_code}</code>"
             if not trade or trade["source"] != "EXPLOITS":
                 self.enqueue_signal_reply(trade["signal_uid"] if trade else None, card)
-            asyncio.create_task(self.send_admin(card))
+                asyncio.create_task(self.send_admin(card))
+            else:
+                log('MANUAL_REJECT', f'{symbol} | {safe_code}')
+                self._manual_schedule_panel_refresh()
             return
 
         if event_name == "updateStream":
@@ -7647,7 +7746,7 @@ class AboodControlBot:
         cid = self._normalize_chat_id_key(chat_id)
         user = str(username or "").strip().lstrip("@").casefold()
         for source, target, pending, parser, max_late in (
-            ("JOCKER1M_1M", self.jocker1m_chat_id, self.jocker1m_pending_queue, parse_jocker1m_signal, 5),
+            ("JOCKER1M_1M", self.jocker1m_chat_id, self.jocker1m_pending_queue, parse_jocker1m_signal, self.JOKER1M_LATE_WINDOW),
             ("JOCKER15M", self.jocker_chat_id, self.jocker_pending_queue, parse_jocker15m_signal, 5),
         ):
             target = str(target or "").strip()
@@ -7663,10 +7762,10 @@ class AboodControlBot:
             if key in self._joker_accepted:
                 continue
             now = datetime.now(tz=TZ_UTC3)
-            if source == "JOCKER15M" and posted_at is not None:
+            if posted_at is not None:
                 posted_ts = posted_at.timestamp() if isinstance(posted_at, datetime) else float(posted_at)
-                if now.timestamp() - posted_ts > 20 * 60:
-                    log("JOKER15_STALE_POST", f"رسالة {message_id}: تجاهل منشور قديم")
+                if now.timestamp() - posted_ts > (6 * 3600 if source == 'JOCKER1M_1M' else 20 * 60):
+                    log("JOKER_STALE_POST", f"{source} | رسالة {message_id}: تجاهل منشور قديم")
                     continue
             item = parser(text, now)
             if not item:
@@ -7674,8 +7773,8 @@ class AboodControlBot:
                 continue
             seconds_to_entry = item["entry_epoch_utc"] - now.timestamp()
             in_entry_window = -max_late <= seconds_to_entry <= 6 * 3600
-            if not in_entry_window and source != "JOCKER15M":
-                log("JOKER_TIME_SKIP", f"{source} | رسالة {message_id}: خارج نافذة الدخول")
+            if not in_entry_window and source == 'JOCKER1M_1M':
+                log("JOKER_TIME_SKIP", f"{source} | رسالة {message_id}: فرق {seconds_to_entry:+.1f} ث؛ خارج نافذة الدخول")
                 continue
             # A fresh channel post may still be forwarded even if its stated entry time has passed.
             if source == "JOCKER15M" and item["is_otc"]:
