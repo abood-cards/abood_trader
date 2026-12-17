@@ -37,6 +37,10 @@ OUTPUT_CHANNEL_VARS = {
     'JOCKER15M': 'JOCKER15M_OUTPUT_CHANNEL_ID', 'FUTURE': 'FUTURE_OUTPUT_CHANNEL_ID',
     'EXPLOITS': 'MANUAL_OUTPUT_CHANNEL_ID', 'SIGNALS': 'SIGNALS_OUTPUT_CHANNEL_ID',
 }
+DEFAULT_OUTPUT_CHANNELS = {
+    'CHESS':'-1004457492083', 'JOCKER1M_1M':'-1005997698022', 'JOCKER15M':'-1005625117495',
+    'FUTURE':'-1005927334996', 'EXPLOITS':'-1005808148907',
+}
 SignalID = tuple[str, int]
 
 # إعدادات قناة الإشارات الخارجية (Pocket option signals / @tarekpocketoptionsignals)
@@ -964,6 +968,8 @@ class AboodControlBot:
         self.channel_queues = {source: asyncio.Queue() for source in OUTPUT_CHANNEL_VARS}
         self.output_channels = self._load_output_channels()
         self._channel_input = None
+        self._profile_upload_target = None
+        self._joker_status = {}
         self._future_publications = OrderedDict()  # key -> (direction, signal UID)
         self.signal_seq = 0
 
@@ -2085,6 +2091,7 @@ class AboodControlBot:
             value = os.getenv(var, '').strip()
             if source == 'CHESS' and not value:
                 value = os.getenv('CHANNEL_ID', '').strip()
+            value = value or DEFAULT_OUTPUT_CHANNELS.get(source, '')
             if re.fullmatch(r'-100[0-9]+', value):
                 destinations[source] = value
             elif value:
@@ -2164,7 +2171,9 @@ class AboodControlBot:
             row = [{'text': f'📤 {label}', 'callback_data': f'chan:out:{key}'}]
             if key in self.JOKER_SOURCES:
                 lines.append(f'↳ المصدر: <code>{html.escape(getattr(self, self.JOKER_SOURCES[key]))}</code> · التنفيذ {"مفعّل" if self.svc_enabled.get(key) else "متوقف"}')
+                lines.append('↳ آخر استقبال: ' + html.escape(self._joker_status.get(key, 'لا يوجد منذ بدء العملية')))
                 row.append({'text':'📥 المصدر', 'callback_data':f'chan:in:{key}'})
+                row.append({'text':'⏸ إيقاف' if self.svc_enabled.get(key) else '▶ تفعيل', 'callback_data':f'chanflip:{key}'})
             rows.append(row)
         lines += ['', f'تداول: {"مفعّل" if self.is_running else "متوقف"} · الوسيط: {"متصل" if self.authenticated else "غير مصادق"} · Telethon: {"متصل" if self.telethon_connected else "غير متصل"}']
         rows.append([{'text':'↩ الرئيسية', 'callback_data':'cmd_status'}])
@@ -3363,7 +3372,7 @@ class AboodControlBot:
                 "document",
                 content_bytes,
                 filename=filename,
-                content_type="text/html; charset=utf-8"
+                content_type="application/json" if filename.endswith(".json") else "text/html; charset=utf-8"
             )
             try:
                 async with self.http_session.post(url, data=form, timeout=aiohttp.ClientTimeout(total=30.0)) as resp:
@@ -3833,11 +3842,10 @@ class AboodControlBot:
             if temp and os.path.exists(temp):
                 os.unlink(temp)
 
-    def _restore_preferences(self):
+    def _restore_preferences(self, doc):
         if self.is_running or self.active_trades or self.manual_pending:
             raise RuntimeError('busy')
-        with open(PREFERENCES_FILE, encoding='utf-8') as f:
-            doc = self._validate_preferences(json.loads(f.read(65537)))
+        doc = self._validate_preferences(doc)
         opts, manual = doc['settings'], doc['manual']
         for k, value in opts.items():
             if isinstance(value, dict):
@@ -3861,37 +3869,70 @@ class AboodControlBot:
         self._save_accounts_storage()
         self._save_bot_state()
 
+    async def _read_profile_document(self, doc):
+        limit = 64 * 1024
+        if not self.http_session or not doc.get('file_id') or not str(doc.get('file_name', '')).lower().endswith('.json'):
+            raise ValueError('expected JSON document')
+        if int(doc.get('file_size') or 0) > limit:
+            raise ValueError('large file')
+        response = await self.tg_api('getFile', {'file_id':doc['file_id']}, req_timeout=8, retries=1)
+        if not response or not response.get('ok'):
+            raise OSError('Telegram getFile')
+        path = response.get('result', {}).get('file_path', '')
+        if not re.fullmatch(r'(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+', path) or any(x in ('.','..') for x in path.split('/')):
+            raise ValueError('invalid Telegram path')
+        url = f'https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{path}'
+        async with self.http_session.get(url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            if resp.status != 200:
+                raise OSError('Telegram download')
+            body = bytearray()
+            async for chunk in resp.content.iter_chunked(8192):
+                body.extend(chunk)
+                if len(body) > limit:
+                    raise ValueError('large file')
+        return json.loads(body.decode('utf-8-sig'))
+
+    async def _accept_profile_document(self, doc):
+        target = self._profile_upload_target
+        if self.awaiting_input != 'PROFILE_UPLOAD' or not target or target[0] != self._manual_risk_key() or time.monotonic() > target[1]:
+            self.awaiting_input = self._profile_upload_target = None
+            await self.send_admin('انتهى طلب الاستعادة أو تغيّر الحساب. اضغط استعادة مرة أخرى.')
+            return
+        try:
+            if self.is_running or self.active_trades or self.manual_pending:
+                raise RuntimeError('busy')
+            profile = await self._read_profile_document(doc)
+            if target[0] != self._manual_risk_key() or time.monotonic() > target[1]:
+                raise ValueError('stale account')
+            self._restore_preferences(profile)
+        except RuntimeError:
+            await self.send_admin('أوقف التداول وانتظر انتهاء الصفقات والأوامر المؤجلة أولًا.')
+            return
+        except (OSError, aiohttp.ClientError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+            await self.send_admin('لم تُطبّق الإعدادات. أرسل ملف JSON صالحًا صادرًا من البوت، حجمه لا يتجاوز 64 كيلوبايت.')
+            return
+        self._profile_upload_target = None
+        await self.send_admin('✅ طُبّقت الإعدادات على الحساب النشط دون تغيير الجلسة أو القنوات. التداول ما زال متوقفًا.', self.build_main_keyboard())
+
     async def _preferences_click(self, action, msg_id):
         note = ''
-        try:
-            if action == 'prefs_save':
-                self._write_preferences()
-                note = 'تم حفظ لقطة الإعدادات في ملف على الخادم؛ حلّت محل النسخة المحفوظة السابقة.'
-            elif action == 'prefs_restore_confirm':
-                confirmation = self._preferences_confirmation
-                self._preferences_confirmation = None
-                if not confirmation or confirmation[:2] != (msg_id, self._manual_risk_key()) or time.monotonic() > confirmation[2]:
-                    raise ValueError('stale confirmation')
-                self._restore_preferences()
-                note = 'تم تطبيق الإعدادات على الحساب النشط. التداول ما زال متوقفًا.'
-        except FileNotFoundError:
-            note = 'لم يُعثر على ملف الإعدادات أو مجلد الحفظ. احفظ نسخة على مساحة تخزين متاحة أولًا.'
-        except RuntimeError:
-            note = 'أوقف التداول وانتظر انتهاء الصفقات قبل الاستعادة.'
-        except (OSError, ValueError, KeyError, TypeError, OverflowError):
-            note = 'تعذّر حفظ الإعدادات أو قراءة الملف؛ تأكّد من صلاحية القيم ومساحة الحفظ.'
-        keyboard = [[{'text': '💾 حفظ الإعدادات الحالية', 'callback_data': 'prefs_save'}],
-                    [{'text': '↩ استعادة للحساب النشط', 'callback_data': 'prefs_restore'}]]
-        if action == 'prefs_restore':
-            self._preferences_confirmation = (msg_id, self._manual_risk_key(), time.monotonic() + 120)
+        if action == 'prefs_save':
+            try:
+                data = json.dumps(self._capture_preferences(), ensure_ascii=False, indent=2, allow_nan=False).encode('utf-8')
+                sent = await self.send_admin_document('trader_preferences.json', data, '💾 إعدادات قابلة للنقل بين الحسابات — بلا جلسات أو أرصدة.')
+                note = 'أُرسل ملف الإعدادات في الخاص.' if sent else 'تعذّر إرسال الملف إلى تيليجرام.'
+            except (ValueError, TypeError, KeyError, OverflowError):
+                note = 'تعذّر إنشاء الملف؛ راجع قيم الإعدادات.'
+        elif action in ('prefs_restore', 'prefs_restore_confirm'):
+            self.awaiting_input = 'PROFILE_UPLOAD'
+            self._profile_upload_target = (self._manual_risk_key(), time.monotonic() + 600)
             name = html.escape(str(self.get_active_account().get('name','')))
-            note = f'سيُستبدل ضبط الحساب <b>{name}</b> بالإعدادات المحفوظة، دون تغيير الجلسة أو تشغيل التداول.'
-            keyboard = [[{'text':'تأكيد الاستعادة','callback_data':'prefs_restore_confirm'}],
-                        [{'text':'رجوع','callback_data':'prefs_menu'}]]
-        keyboard.append([{'text':'↩ الرئيسية','callback_data':'cmd_status'}])
-        await self.tg_api('editMessageText', {'chat_id': ADMIN_CHAT_ID, 'message_id': msg_id, 'parse_mode':'HTML',
-            'text':'💾 <b>حفظ واستعادة الضبط</b>\nنسخة واحدة مشتركة بين الحسابات. لا تتضمن جلسات أو أرصدة أو أوامر.\n' + note,
-            'reply_markup':{'inline_keyboard':keyboard}})
+            note = f'أرسل ملف JSON كمستند خلال 10 دقائق. سيُطبّق على <b>{name}</b> بعد التحقق، بشرط توقف التداول وعدم وجود صفقات أو أوامر مؤجلة.'
+        keyboard = [[{'text':'💾 حفظ وإرسال الملف','callback_data':'prefs_save'}],
+                    [{'text':'↩ استعادة من ملف','callback_data':'prefs_restore'}],
+                    [{'text':'الرئيسية','callback_data':'cmd_status'}]]
+        await self.tg_api('editMessageText', {'chat_id':ADMIN_CHAT_ID,'message_id':msg_id,'parse_mode':'HTML',
+             'text':'💾 <b>حفظ واستعادة الضبط</b>\n' + note, 'reply_markup':{'inline_keyboard':keyboard}})
 
     def _risk_note(self, key, text, interval=180):
         key = (*self._manual_risk_key(), key)
@@ -4418,6 +4459,20 @@ class AboodControlBot:
                         await self._manual_callback(data, msg_id, cq['id'])
                         continue
                     self.manual_panel = None
+                    if data.startswith('chanflip:') and data[9:] in self.JOKER_SOURCES:
+                        service = data[9:]
+                        enabled = not self.svc_enabled.get(service, False)
+                        self.awaiting_input = None
+                        self.svc_enabled[service] = enabled
+                        self.get_active_account()['cfg']['services'][service] = enabled
+                        self._save_accounts_storage()
+                        self._save_bot_state()
+                        if not enabled:
+                            (self.jocker1m_pending_queue if service == 'JOCKER1M_1M' else self.jocker_pending_queue).clear()
+                        panel, keys = self._channels_panel()
+                        asyncio.create_task(self.tg_api('answerCallbackQuery', {'callback_query_id':cq['id']}, retries=1))
+                        await self.tg_api('editMessageText', {'chat_id':ADMIN_CHAT_ID,'message_id':msg_id,'text':panel,'parse_mode':'HTML','reply_markup':keys})
+                        continue
                     if data == 'channels_menu' or data.startswith('chan:'):
                         self.awaiting_input = self._channel_input = None
                         asyncio.create_task(self.tg_api('answerCallbackQuery', {'callback_query_id': cq['id']}, req_timeout=4, retries=1))
@@ -5472,6 +5527,15 @@ class AboodControlBot:
 
                     # 2) إذا وصلت رسالة من القناة المصدر أو مُوجّهة منها في الخاص
                     if chat_id != str(ADMIN_CHAT_ID) or str(msg.get("from", {}).get("id")) != str(ADMIN_CHAT_ID):
+                        continue
+                    if self.awaiting_input == 'PROFILE_UPLOAD':
+                        if text in ('/cancel','/start'):
+                            self.awaiting_input = self._profile_upload_target = None
+                            await self.send_admin('أُلغي طلب الاستعادة.', self.build_main_keyboard())
+                        elif isinstance(msg.get('document'), dict):
+                            await self._accept_profile_document(msg['document'])
+                        else:
+                            await self.send_admin('أرسل ملف JSON كمستند، أو /cancel للإلغاء.')
                         continue
                     fwd_origin = msg.get("forward_origin") or {}
                     fwd_chat = msg.get("forward_from_chat") or (fwd_origin.get("chat") if fwd_origin.get("type") == "channel" else None)
@@ -6931,8 +6995,8 @@ class AboodControlBot:
         pair = html.escape(trade['asset'])
         card = (f"📊 <code>{pair}</code>\n{dot} <b>{trade['direction'].upper()}</b>\n"
                 f"🕒 <code>{self._manual_clock(trade['entry_wall'])}</code> [UTC+3]\n"
-                f"⌛ <b>{trade['duration_sec']//60} M</b>\n"
-                )
+                f"⌛ <b>{trade['duration_sec']//60} دقيقة</b>\n"
+                f"<i>{'وقت فتح المنصة' if broker_time is not None else 'وقت إرسال الأمر'} · {'Demo' if self.is_demo_mode else 'Live'}</i>")
         trade['signal_uid'] = self.enqueue_new_signal(card, source='EXPLOITS')
         self._risk_note('manual_entry', '🌿 خذ نفسًا. التزم بالمبلغ الذي اخترته مسبقًا، ولا تستعجل صفقة ثانية.')
 
@@ -8141,7 +8205,7 @@ class AboodControlBot:
     @staticmethod
     def _normalize_chat_id_key(raw_cid: str) -> str:
         s = str(raw_cid or "").strip()
-        if s.startswith("-100"):
+        if s.startswith('-100'):
             return s[4:]
         if s.startswith("-"):
             return s[1:]
@@ -8175,10 +8239,19 @@ class AboodControlBot:
                 if now.timestamp() - posted_ts > (6 * 3600 if source == 'JOCKER1M_1M' else 20 * 60):
                     log("JOKER_STALE_POST", f"{source} | رسالة {message_id}: تجاهل منشور قديم")
                     continue
-            item = parser(text, now)
+            self._joker_status[source] = 'وصل منشور من المصدر'
+            offset_var = 'JOCKER1M_SOURCE_UTC_OFFSET' if source == 'JOCKER1M_1M' else 'JOCKER15M_SOURCE_UTC_OFFSET'
+            try:
+                clock = timezone(timedelta(hours=float(os.getenv(offset_var, '3'))))
+            except (ValueError, OverflowError):
+                clock = TZ_UTC3
+                log('JOKER_CLOCK_CONFIG', f'{offset_var}: قيمة غير صالحة؛ استخدام UTC+3')
+            item = parser(text, now.astimezone(clock))
             if not item:
+                self._joker_status[source] = 'وصل منشور؛ لم يطابق صيغة الدخول'
                 log("JOKER_PARSE_SKIP", f"{source} | رسالة {message_id}: لا يوجد زوج ووقت واتجاه واضح")
                 continue
+            item['entry_time_utc3_str'] = datetime.fromtimestamp(item['entry_epoch_utc'], TZ_UTC3).strftime('%H:%M:%S')
             seconds_to_entry = item["entry_epoch_utc"] - now.timestamp()
             in_entry_window = -max_late <= seconds_to_entry <= 6 * 3600
             if not in_entry_window:
@@ -8205,6 +8278,7 @@ class AboodControlBot:
                     card += "\nℹ️ للنشر فقط: الخدمة أو التداول متوقف."
                 else:
                     card += "\n🕒 مجدولة للدخول؛ بانتظار وقت الإشارة."
+            self._joker_status[source] = ('مجدولة ' if trade_queued else 'للنشر فقط ') + item['entry_time_utc3_str'] + (' · الخدمة متوقفة' if not enabled else '')
             item["signal_uid"] = self.enqueue_new_signal(card, source=source)
             if trade_queued:
                 pending.append(item)
