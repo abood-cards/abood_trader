@@ -3592,13 +3592,13 @@ class AboodControlBot:
         if self.limits_enabled and self.account_balance is None:
             return 'انتظر ظهور الرصيد لتطبيق حدود التداول.'
         queued = len(self.manual_pending) if reserve else 0
-        if len(self.active_trades) + queued >= self.max_concurrent_trades:
-            return 'وصلت إلى الحد العام للصفقات المتزامنة.'
+        #if len(self.active_trades) + queued >= self.max_concurrent_trades:
+            #return 'وصلت إلى الحد العام للصفقات المتزامنة.'
         active = [t for t in self.active_trades if t.get('source') == 'EXPLOITS']
         if len(active) + queued >= slots:
             return 'وصلت إلى الحد الخاص بالصفقات اليدوية.'
-        if any(t['asset'] == asset for t in active) or (reserve and asset in self.manual_pending.values()):
-            return 'يوجد أمر يدوي نشط أو مؤجل على هذا الزوج.'
+        #if any(t['asset'] == asset for t in active) or (reserve and asset in self.manual_pending.values()):
+            #return 'يوجد أمر يدوي نشط أو مؤجل على هذا الزوج.'
         return None
 
     def _manual_view(self, msg_id, *, asset=None, minutes=None, note='', token=None, screen='trade'):
