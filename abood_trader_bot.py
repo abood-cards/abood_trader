@@ -734,7 +734,7 @@ class AboodControlBot:
                         "FUTURE": 80,
             "JOCKER15M": 80,
             "JOCKER1M_1M": 80,
-            "EXPLOITS": 85,
+            "EXPLOITS": 50,
         }
         self.svc_channel_names = {
             "FUTURE": os.getenv("FUTURE_CHANNEL_NAME", "قناة المستقبلية").strip(),
@@ -3568,7 +3568,7 @@ class AboodControlBot:
             return 'ابدأ التداول من الرئيسية وتأكد من اتصال الحساب.'
         if not self._is_manual_fx(asset) or asset not in self.open_assets:
             return 'الزوج غير متاح الآن في السوق العادي.'
-        if self.svc_payout_filter_enabled.get('EXPLOITS', True) and self.payouts.get(asset, 0) < self.svc_min_payout.get('EXPLOITS', 85):
+        if self.svc_payout_filter_enabled.get('EXPLOITS', True) and self.payouts.get(asset, 0) < self.svc_min_payout.get('EXPLOITS', 50):
             return 'عائد الزوج أقل من الحد المضبوط للثغرات.'
         if self.limits_enabled and self.account_balance is None:
             return 'انتظر ظهور الرصيد لتطبيق حدود التداول.'
@@ -3602,7 +3602,7 @@ class AboodControlBot:
                 f'الزوج: <code>{asset or "—"}</code> · المدة: <b>{minutes or "—"}</b> دقيقة · المبلغ: <b>${amount:g}</b>\n\n'
                 'اختر زوجًا من السوق العادي ومدة، ثم اضغط شراء أو بيع. لا تدبيل ولا تنفيذ تلقائي.')
         if self.svc_payout_filter_enabled.get('EXPLOITS', True):
-            text += f"\nالحد الأدنى للعائد: {self.svc_min_payout.get('EXPLOITS', 85)}%."
+            text += f"\nالحد الأدنى للعائد: {self.svc_min_payout.get('EXPLOITS', 50)}%."
         if not pairs:
             text += '\n\nلا توجد أزواج عملات مفتوحة في بيانات المنصة الآن.'
         if note:
