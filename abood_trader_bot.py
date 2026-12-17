@@ -734,7 +734,7 @@ class AboodControlBot:
                         "FUTURE": 80,
             "JOCKER15M": 80,
             "JOCKER1M_1M": 80,
-            "EXPLOITS": 50,
+            "EXPLOITS": 85,
         }
         self.svc_channel_names = {
             "FUTURE": os.getenv("FUTURE_CHANNEL_NAME", "قناة المستقبلية").strip(),
@@ -784,6 +784,7 @@ class AboodControlBot:
         self.exploit_base_amount = 1.0
         self.manual_panel = None
         self.manual_amount_context = None
+        self.manual_pending = {}
         self.exploit_mtg_steps = 1
         self.exploit_mtg_multiplier = 2.0
         self.exploit_entry_delay = 0.0
@@ -1467,6 +1468,7 @@ class AboodControlBot:
             "mtg_steps": {**defaults["mtg_steps"], **(saved_cfg.get("mtg_steps") or {})},
             "mtg_mult": {**defaults["mtg_mult"], **(saved_cfg.get("mtg_mult") or {})},
             "services": {**defaults["services"], **(saved_cfg.get("services") or {})},
+            "manual_settings": saved_cfg["manual_settings"] if isinstance(saved_cfg.get("manual_settings"), dict) else {},
             "limits_enabled": bool(saved_cfg.get("limits_enabled", defaults["limits_enabled"])),
             "profit_limit": float(saved_cfg.get("profit_limit", defaults["profit_limit"])),
             "loss_limit": float(saved_cfg.get("loss_limit", defaults["loss_limit"])),
@@ -1557,6 +1559,7 @@ class AboodControlBot:
     def _prepare_account_switch(self, demo: bool):
         self.manual_panel = None
         self.manual_amount_context = None
+        self.manual_pending.clear()
         self.is_running = False
         self.authenticated = False
         self.is_demo_mode = demo
@@ -2050,6 +2053,8 @@ class AboodControlBot:
         self.active_trades.clear()
 
     def full_reset_to_scanning(self, reason: str):
+        if not self.is_running:
+            self.manual_pending.clear()
         log("MODE", f"إعادة ضبط كاملة والعودة للمسح ({reason})")
         self.mode = "SCANNING"
         self.locked_candidates.clear()
@@ -2066,7 +2071,7 @@ class AboodControlBot:
     # ==========================================
     # واجهة التحكم (زر جانبي للتبديل بين الشطرنج وقناة الإشارات)
     # ==========================================
-    def build_main_keyboard(self) -> dict:
+    def build_main_keyboard(self, section=None) -> dict:
         toggle_btn = (
             {"text": "⏹ إيقاف البوت", "callback_data": "cmd_stop"}
             if self.is_running
@@ -2257,26 +2262,27 @@ class AboodControlBot:
                 [{"text": f"⏱ التقديم ({self.entry_lead_seconds}ث)", "callback_data": "set_lead"}]
             ]
 
-        rows = [
-            [toggle_btn, {"text": "🔄 تحديث", "callback_data": "cmd_status"}],
-            [accounts_btn, mode_btn],
-            [{"text": "🎛 الثغرات · دخول يدوي", "callback_data": "manual_open"}],
-            [mk_svc_btn("CHESS"), mk_svc_btn("FUTURE")],
-            [mk_svc_btn("JOCKER1M_1M"), mk_svc_btn("JOCKER15M")],
-            [mk_svc_btn("SIGNALS"), cur_svc_toggle],
-            *svc_specific_rows,
-            [p_filt_toggle_btn, p_filt_set_btn],
-            [limits_btn, boost_btn],
-            [
-                {"text": f"📊 إحصائيات {svc_titles[cur_view]}", "callback_data": f"stats_view_{cur_view}"},
-                {"text": "🌐 الإحصائيات الشاملة", "callback_data": "stats_view_ALL"}
-            ],
-            [
-                {"text": f"🗑️ تصفير {svc_titles[cur_view]}", "callback_data": f"stats_reset_{cur_view}"},
-                {"text": "🔬 المحلل", "callback_data": "menu_analyzer"},
-                {"text": "📢 نشر التقرير بالقناة", "callback_data": "stats_publish"}
-            ]
-        ]
+        back = [{"text": "↩ الرئيسية", "callback_data": "cmd_status"}]
+        if section == 'services':
+            rows = [[mk_svc_btn("CHESS"), mk_svc_btn("FUTURE")],
+                    [mk_svc_btn("JOCKER1M_1M"), mk_svc_btn("JOCKER15M")], [mk_svc_btn("SIGNALS")], back]
+        elif section == 'reports':
+            rows = [[{"text": f"📊 {svc_titles[cur_view]}", "callback_data": f"stats_view_{cur_view}"},
+                     {"text": "🌐 الإحصائيات الشاملة", "callback_data": "stats_view_ALL"}],
+                    [{"text": "🔬 المحلل", "callback_data": "menu_analyzer"}, {"text": "📢 نشر التقرير", "callback_data": "stats_publish"}],
+                    [{"text": "🗑 تصفير إحصائيات الخدمة", "callback_data": f"stats_reset_{cur_view}"}], back]
+        elif section == 'control':
+            rows = [[accounts_btn, mode_btn], [limits_btn, boost_btn], back]
+        elif section == 'service':
+            rows = [[cur_svc_toggle], *svc_specific_rows, [p_filt_toggle_btn, p_filt_set_btn],
+                    [{"text": "↩ الخدمات", "callback_data": "compact_services"}]]
+        else:
+            rows = [[toggle_btn, {"text": "↻ تحديث", "callback_data": "cmd_status"}],
+                    [{"text": "🎛 الثغرات · دخول يدوي", "callback_data": "manual_open"}],
+                    [{"text": "🧩 الخدمات", "callback_data": "compact_services"},
+                     {"text": "⚙ الحساب والمخاطر", "callback_data": "compact_control"}],
+                    [{"text": "📊 التقارير والمحلل", "callback_data": "compact_reports"},
+                     {"text": "🔧 إعدادات الخدمة", "callback_data": "compact_service"}]]
         return {"inline_keyboard": rows}
 
     def _queue_future_signals(self, text, now=None, posted_at=None):
@@ -3561,39 +3567,74 @@ class AboodControlBot:
     def _manual_amount(self):
         return float(self.get_active_account().get('cfg', {}).get('base_amounts', {}).get('EXPLOITS', self.exploit_base_amount))
 
-    def _manual_error(self, asset, context):
+    def _manual_config(self):
+        cfg = self.get_active_account().get('cfg', {}).get('manual_settings', {})
+        def bounded(key, default, low, high):
+            try:
+                value = float(cfg.get(key, default))
+                return value if math.isfinite(value) and low <= value <= high else default
+            except (TypeError, ValueError):
+                return default
+        return (self._manual_amount(), int(bounded('payout', self.svc_min_payout.get('EXPLOITS', 85), 0, 100)),
+                int(bounded('slots', max(1, self.max_concurrent_trades), 1, 100)),
+                bounded('delay', 0.0, 0, 30), bool(cfg.get('filter', self.svc_payout_filter_enabled.get('EXPLOITS', True))))
+
+    def _manual_error(self, asset, context, *, reserve=False):
         if context != self._manual_context():
             return 'تغيّر الحساب أو الاتصال. افتح اللوحة مجددًا.'
         if not self.is_running or not self.ws or not self.authenticated or self._connection_auth_frame != self.auth_frame:
             return 'ابدأ التداول من الرئيسية وتأكد من اتصال الحساب.'
         if not self._is_manual_fx(asset) or asset not in self.open_assets:
             return 'الزوج غير متاح الآن في السوق العادي.'
-        if self.svc_payout_filter_enabled.get('EXPLOITS', True) and self.payouts.get(asset, 0) < self.svc_min_payout.get('EXPLOITS', 50):
-            return 'عائد الزوج أقل من الحد المضبوط للثغرات.'
+        _, payout, slots, _, filtered = self._manual_config()
+        if filtered and self.payouts.get(asset, -1) < payout:
+            return 'عائد الزوج أقل من الحد المضبوط أو غير معروف.'
         if self.limits_enabled and self.account_balance is None:
             return 'انتظر ظهور الرصيد لتطبيق حدود التداول.'
-        if len(self.active_trades) >= self.max_concurrent_trades:
-            return 'وصلت إلى الحد الأقصى للصفقات المتزامنة.'
-        if any(t['source'] == 'EXPLOITS' and t['asset'] == asset for t in self.active_trades):
-            return 'يوجد أمر يدوي نشط على هذا الزوج بالفعل.'
+        queued = len(self.manual_pending) if reserve else 0
+        if len(self.active_trades) + queued >= self.max_concurrent_trades:
+            return 'وصلت إلى الحد العام للصفقات المتزامنة.'
+        active = [t for t in self.active_trades if t.get('source') == 'EXPLOITS']
+        if len(active) + queued >= slots:
+            return 'وصلت إلى الحد الخاص بالصفقات اليدوية.'
+        if any(t['asset'] == asset for t in active) or (reserve and asset in self.manual_pending.values()):
+            return 'يوجد أمر يدوي نشط أو مؤجل على هذا الزوج.'
         return None
 
-    def _manual_view(self, msg_id, *, asset=None, minutes=None, note='', token=None):
+    def _manual_view(self, msg_id, *, asset=None, minutes=None, note='', token=None, screen='trade'):
         token = token or secrets.token_hex(5)
         order_token = secrets.token_hex(4)
         pairs = self._manual_market_pairs()
         asset = asset if asset in pairs else None
-        amount = self._manual_amount()
+        config = self._manual_config()
+        amount, payout, slots, delay, filtered = config
         self.manual_panel = {'token': token, 'msg_id': msg_id, 'asset': asset, 'minutes': minutes,
-                             'amount': amount, 'context': self._manual_context(), 'order_token': order_token}
+                             'amount': amount, 'context': self._manual_context(), 'order_token': order_token, 'config': config, 'screen': screen}
         def btn(label, action):
             return {'text': label, 'callback_data': f'manual:{token}:{action}'}
+        if screen == 'settings':
+            text = (f"🎛 <b>الثغرات · الإعدادات</b>\n\n"
+                    f"مبلغ ثابت: <b>${amount:g}</b> · تأخير: <b>{delay:g} ث</b>\n"
+                    f"فلتر العائد: <b>{'مفعّل' if filtered else 'متوقف'}</b> · الحد: <b>{payout}%</b>\n"
+                    f"حد اليدوي: <b>{slots}</b> · سقف البوت: <b>{self.max_concurrent_trades}</b>\n"
+                    f"الأوامر بانتظار الإرسال: <b>{len(self.manual_pending)}</b>\n\n"
+                    "الإعدادات تُحفظ للحساب النشط. لا تدبيل. لا يتجاوز اليدوي سقف البوت العام.")
+            if note:
+                text += '\n\n' + html.escape(note)
+            rows = [[btn('▶ لوحة الدخول', 'trade')],
+                    [btn(f'💵 ${amount:g}', 'amount'), btn(f'⏱ {delay:g} ث', 'delay')],
+                    [btn(f'📈 العائد {payout}%', 'payout'), btn(f'🎚 التزامن {slots}', 'slots')],
+                    [btn('تعطيل فلتر العائد' if filtered else 'تفعيل فلتر العائد', 'filter')]]
+            if self.manual_pending:
+                rows.append([btn(f'✕ إلغاء المؤجلة ({len(self.manual_pending)})', 'cancel')])
+            rows.append([{'text': '↩ الرئيسية', 'callback_data': 'cmd_status'}])
+            return text, {'inline_keyboard': rows}
         rows = [[btn(('✓ ' if pair == asset else '') + pair, f'a{pair}') for pair in pairs[i:i+4]] for i in range(0, len(pairs), 4)]
         for group in (self.MANUAL_MINUTES[:4], self.MANUAL_MINUTES[4:]):
             rows.append([btn(('✓ ' if m == minutes else '') + f'{m} د', f't{m}') for m in group])
         if asset and minutes:
             rows.append([btn('🟢 تنفيذ شراء · CALL', f'call-{order_token}'), btn('🔴 تنفيذ بيع · PUT', f'put-{order_token}')])
-        rows += [[btn(f'💵 المبلغ الثابت ${amount:g}', 'amount'), btn('↻ تحديث السوق', 'refresh')],
+        rows += [[btn('⚙ الإعدادات', 'settings'), btn('↻ تحديث السوق', 'refresh')],
                  [{'text': '↩ الرئيسية', 'callback_data': 'cmd_status'}]]
         acc = html.escape(str(self.get_active_account().get('name', '')))
         mode = '🧪 Demo' if self.is_demo_mode else '💵 Live'
@@ -3601,8 +3642,9 @@ class AboodControlBot:
         text = (f'🎛 <b>الثغرات | دخول يدوي</b>\n\n<b>{acc}</b> · {mode}\n{ready}\n'
                 f'الزوج: <code>{asset or "—"}</code> · المدة: <b>{minutes or "—"}</b> دقيقة · المبلغ: <b>${amount:g}</b>\n\n'
                 'اختر زوجًا من السوق العادي ومدة، ثم اضغط شراء أو بيع. لا تدبيل ولا تنفيذ تلقائي.')
-        if self.svc_payout_filter_enabled.get('EXPLOITS', True):
-            text += f"\nالحد الأدنى للعائد: {self.svc_min_payout.get('EXPLOITS', 50)}%."
+        text += f'\nالتأخير: {delay:g} ث · الحد اليدوي: {slots}'
+        if filtered:
+            text += f' · العائد: ≥ {payout}%'
         if not pairs:
             text += '\n\nلا توجد أزواج عملات مفتوحة في بيانات المنصة الآن.'
         if note:
@@ -3623,7 +3665,7 @@ class AboodControlBot:
         if data in ('manual_open', 'select_svc_view_EXPLOITS'):
             self.awaiting_input = None
             asyncio.create_task(answer())
-            await self._show_manual(msg_id)
+            await self._show_manual(msg_id, screen='settings')
             return
         parts = data.split(':')
         panel = self.manual_panel
@@ -3632,31 +3674,55 @@ class AboodControlBot:
             return
         action = parts[2]
         asset, minutes = panel['asset'], panel['minutes']
-        if action == 'amount':
-            self.manual_amount_context = (msg_id, panel['context'], asset, minutes)
+        if action in ('trade', 'settings', 'filter', 'cancel'):
+            note = ''
+            if action == 'filter':
+                cfg = self.get_active_account()['cfg'].setdefault('manual_settings', {})
+                cfg['filter'] = not self._manual_config()[4]
+                self._save_accounts_storage()
+                self.manual_pending.clear()
+                note = 'تم تحديث فلتر العائد وإلغاء أي أمر مؤجل لم يُرسل.'
+            elif action == 'cancel':
+                count = len(self.manual_pending)
+                self.manual_pending.clear()
+                note = f'أُلغي {count} أمر لم يُرسل بعد؛ الأوامر المرسلة لا تُلغى.'
+            self.awaiting_input = self.manual_amount_context = None
+            asyncio.create_task(answer())
+            await self._show_manual(msg_id, asset=asset, minutes=minutes, screen='trade' if action == 'trade' else 'settings', note=note)
+            return
+        prompts = {'amount': 'المبلغ الثابت بالدولار، من 1 وبحد أقصى منزلتان عشريتان (مثال: 2.50)',
+                   'payout': 'أقل عائد، عدد صحيح من 0 إلى 100 (مثال: 85)',
+                   'slots': 'الحد اليدوي للصفقات، عدد صحيح من 1 إلى 100 (مع احترام حد البوت العام)',
+                   'delay': 'زمن الانتظار من 0 إلى 30 ثانية (مثال: 0.25 أو 3؛ صفر للإرسال الفوري)'}
+        if action in prompts:
+            self.manual_amount_context = (msg_id, panel['context'], asset, minutes, action)
             self.manual_panel = None
             self.awaiting_input = 'MANUAL_FIXED_AMOUNT'
             asyncio.create_task(answer())
-            await self.send_admin('💵 أرسل المبلغ الثابت بالدولار، رقمًا من 1 فأعلى (مثال: <code>2.50</code>).')
+            await self.send_admin('✏️ أرسل ' + prompts[action] + '.', {'inline_keyboard': [[{'text': '↩ الإعدادات', 'callback_data': 'manual_open'}]]})
             return
         direction, _, order_token = action.partition('-')
         if direction in ('call', 'put'):
             if order_token != panel['order_token']:
                 await answer('تغيّر الاختيار؛ استخدم زر التنفيذ الظاهر حاليًا.')
                 return
-            if not asset or minutes not in self.MANUAL_MINUTES or self._manual_amount() != panel['amount']:
+            if not asset or minutes not in self.MANUAL_MINUTES or self._manual_config() != panel['config']:
                 await answer('الإعدادات تغيّرت؛ حدّث اللوحة.')
                 return
-            err = self._manual_error(asset, panel['context'])
+            err = self._manual_error(asset, panel['context'], reserve=True)
             if err:
                 await answer(err)
                 return
             self.manual_panel = None  # Single-use order button, consumed before any await.
             asyncio.create_task(answer())
-            sent = await self.open_trade(asset, direction, 0, 0, 0, None, cycle_base=panel['amount'],
-                                         trade_source='EXPLOITS', duration_sec=minutes * 60)
-            note = 'أُرسل الطلب؛ بانتظار تأكيد المنصة.' if sent else 'لم يثبت إرسال الأمر. راجع سجل المنصة قبل أي محاولة جديدة.'
-            # Fresh orders must be selected deliberately; the old tap cannot be replayed.
+            delay = panel['config'][3]
+            if delay:
+                self.manual_pending[order_token] = asset
+                asyncio.create_task(self._manual_delayed(order_token, panel, direction))
+                note = f'الطلب في انتظار الإرسال لمدة {delay:g} ث. يمكن إلغاؤه من الإعدادات قبل الإرسال.'
+            else:
+                sent = await self._manual_send(panel, direction)
+                note = 'أُرسل الطلب؛ بانتظار تأكيد المنصة.' if sent else 'لم يثبت إرسال الأمر. راجع سجل المنصة قبل أي محاولة جديدة.'
             await self._show_manual(msg_id, note=note)
             return
         if action.startswith('a') and action[1:] in self._manual_market_pairs():
@@ -3669,6 +3735,59 @@ class AboodControlBot:
         self.awaiting_input = None
         asyncio.create_task(answer())
         await self._show_manual(msg_id, asset=asset, minutes=minutes, token=panel['token'])
+
+    async def _manual_save_input(self, text):
+        ctx = self.manual_amount_context
+        if not ctx or ctx[1] != self._manual_context():
+            self.awaiting_input = self.manual_amount_context = None
+            await self.send_admin('تغيّر الحساب أو الاتصال. افتح إعدادات اليدوي من جديد.')
+            return False
+        field = ctx[4]
+        try:
+            val = float(text.strip().translate(str.maketrans('٫،', '.,')).replace(',', '.').strip('$%٪ '))
+            if not math.isfinite(val):
+                raise ValueError
+            valid = {'amount': val >= 1 and round(val, 2) == val,
+                     'payout': 0 <= val <= 100 and val.is_integer(),
+                     'slots': 1 <= val <= 100 and val.is_integer(),
+                     'delay': 0 <= val <= 30 and round(val, 3) == val}
+            if not valid[field]:
+                raise ValueError
+        except (ValueError, OverflowError):
+            await self.send_admin('القيمة خارج النطاق أو الصيغة غير صحيحة. أعد إرسالها حسب التعليمات.')
+            return False
+        cfg = self.get_active_account()['cfg']
+        if field == 'amount':
+            cfg.setdefault('base_amounts', {})['EXPLOITS'] = val
+            self.exploit_base_amount = val
+        else:
+            cfg.setdefault('manual_settings', {})[field] = val
+        self.manual_pending.clear()
+        self._save_accounts_storage()
+        self.awaiting_input = self.manual_amount_context = None
+        await self._show_manual(ctx[0], asset=ctx[2], minutes=ctx[3], screen='settings', note='تم الحفظ. أُلغيت الأوامر المؤجلة غير المرسلة إن وُجدت.')
+        return True
+
+    async def _manual_send(self, panel, direction):
+        return await self.open_trade(panel['asset'], direction, 0, 0, 0, None, cycle_base=panel['amount'],
+                                     trade_source='EXPLOITS', duration_sec=panel['minutes'] * 60)
+
+    async def _manual_delayed(self, token, panel, direction):
+        try:
+            await asyncio.sleep(panel['config'][3])
+            if self.manual_pending.pop(token, None) is None:
+                return
+            reason = self._manual_error(panel['asset'], panel['context'])
+            if reason or panel['config'] != self._manual_config():
+                await self.send_admin('⛔ أُلغي الأمر المؤجل: ' + (reason or 'تغيّرت الإعدادات.'))
+                return
+            sent = await self._manual_send(panel, direction)
+            await self.send_admin('📤 أُرسل الأمر المؤجل؛ بانتظار تأكيد المنصة.' if sent else
+                                  '⚠️ لم يثبت إرسال الأمر المؤجل. راجع سجل المنصة قبل المحاولة.')
+        except Exception as exc:
+            log('MANUAL_DELAY_ERR', type(exc).__name__)
+        finally:
+            self.manual_pending.pop(token, None)
 
     async def tg_api(self, method: str, payload: dict, req_timeout: float = 15.0, retries: int = 3):
         if not self.http_session or getattr(self.http_session, 'closed', False):
@@ -3909,6 +4028,17 @@ class AboodControlBot:
                             await self._manual_callback(data, msg_id, cq['id'])
                             continue
                         self.manual_panel = None
+                        if data in ('compact_services', 'compact_control', 'compact_reports', 'compact_service'):
+                            self.awaiting_input = None
+                            asyncio.create_task(self.tg_api('answerCallbackQuery', {'callback_query_id': cq['id']}, req_timeout=5, retries=1))
+                            label, menu = {
+                                'compact_services': ('🧩 الخدمات', 'services'), 'compact_control': ('⚙ الحساب والمخاطر', 'control'),
+                                'compact_reports': ('📊 التقارير والمحلل', 'reports'), 'compact_service': ('🔧 إعدادات الخدمة', 'service')
+                            }[data]
+                            await self.tg_api('editMessageText', {'chat_id': ADMIN_CHAT_ID, 'message_id': msg_id,
+                                'text': '<b>' + label + '</b>\n\n' + self.format_dashboard_text(), 'parse_mode': 'HTML',
+                                'reply_markup': self.build_main_keyboard(menu)})
+                            continue
                         if data == "stats_reset":
                             self.reset_daily_stats()
                             asyncio.create_task(self.tg_api("answerCallbackQuery", {
@@ -4921,7 +5051,7 @@ class AboodControlBot:
                             "message_id": msg_id,
                             "text": self.format_dashboard_text(),
                             "parse_mode": "HTML",
-                            "reply_markup": self.build_main_keyboard()
+                            "reply_markup": self.build_main_keyboard('service' if data.startswith(('select_svc_view_', 'toggle_svc_')) else None)
                         })
 
                     elif "message" in update:
@@ -5367,24 +5497,7 @@ class AboodControlBot:
                             except ValueError:
                                 pass
                         elif self.awaiting_input == 'MANUAL_FIXED_AMOUNT':
-                            ctx = self.manual_amount_context
-                            if not ctx or ctx[1] != self._manual_context():
-                                self.awaiting_input = self.manual_amount_context = None
-                                await self.send_admin('تغيّر الحساب أو الاتصال. افتح لوحة الدخول اليدوي مجددًا.')
-                                continue
-                            try:
-                                val = float(text.strip().replace(',', '.').lstrip('$'))
-                                if not math.isfinite(val) or val < 1 or round(val, 2) != val:
-                                    raise ValueError
-                            except ValueError:
-                                await self.send_admin('أرسل مبلغًا صالحًا من 1 فأعلى، بمنزلتين عشريتين كحد أقصى.')
-                                continue
-                            self.get_active_account()['cfg'].setdefault('base_amounts', {})['EXPLOITS'] = val
-                            self.exploit_base_amount = val
-                            self._save_accounts_storage()
-                            self._save_bot_state()
-                            self.awaiting_input = self.manual_amount_context = None
-                            await self._show_manual(ctx[0], asset=ctx[2], minutes=ctx[3], note='تم ضبط المبلغ الثابت.')
+                            await self._manual_save_input(text)
                             continue
                         elif self.awaiting_input == "EXPLOIT_BASE_AMOUNT":
                             try:
