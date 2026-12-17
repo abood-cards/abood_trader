@@ -64,6 +64,7 @@ DEFAULT_LIVE_AUTH_FRAME = os.getenv(
 )
 
 ACCOUNTS_FILE = "accounts.json"
+PREFERENCES_FILE = os.getenv("BOT_PREFERENCES_FILE", "trader_preferences.json")
 STATE_FILE = "bot_state.json"
 
 FALLBACK_CURRENCIES = [
@@ -583,11 +584,21 @@ def _card_field(line):
 
 def parse_jocker15m_signal(text: str, now_utc3: datetime) -> dict | None:
     lines = _card_lines(text)
-    if len(lines) < 5 or not _JOKER15_HEAD.fullmatch(lines[0]):
+    if lines and _JOKER15_HEAD.fullmatch(lines[0]):
+        lines = lines[1:]
+    if len(lines) < 4:
         return None
-    pair, direction, clock, duration = map(_card_field, lines[1:5])
-    item = _signal_from_fields(pair, clock, duration, direction, now_utc3)
-    return item if item and item['duration_sec'] == 900 else None
+    pair, b, c, d = map(_card_field, lines[:4])
+    for clock, duration, direction in ((c, d, b), (b, c, d)):
+        item = _signal_from_fields(pair, clock, duration, direction, now_utc3)
+        if item and item['duration_sec'] == 900:
+            delta = item['entry_epoch_utc'] - now_utc3.timestamp()
+            if delta < -18 * 3600:
+                item['entry_epoch_utc'] += 86400
+            elif delta > 18 * 3600:
+                item['entry_epoch_utc'] -= 86400
+            return item
+    return None
 
 
 def parse_future_signals_batch(text: str, now_utc3: datetime) -> list[dict]:
@@ -803,6 +814,9 @@ class AboodControlBot:
         self.manual_panel = None
         self.manual_amount_context = None
         self.manual_pending = {}
+        self._risk_note_times = {}
+        self._manual_cooldowns = {}
+        self._preferences_confirmation = None
         self._manual_tick_wall = {}
         self._manual_panel_refresh = None
         self.exploit_mtg_steps = 1
@@ -1083,6 +1097,9 @@ class AboodControlBot:
                     self.jocker_stats_date = today_str
                     self.jocker_daily_records = list(st.get("jocker_daily_records", []))
                     self.jocker_total_turnover = float(st.get("jocker_total_turnover", 0.0))
+                for key in ('base_amount', 'global_steps', 'pair_steps', 'max_locked_pairs', 'max_concurrent_trades', 'martingale_enabled', 'fast_mode'):
+                    if key in st.get('portable_runtime', {}):
+                        setattr(self, key, type(getattr(self, key))(st['portable_runtime'][key]))
                 saved_view = str(st.get("selected_service_view", self.bot_engine_mode)).upper()
                 if saved_view in self.svc_enabled:
                     self.selected_service_view = saved_view
@@ -1094,6 +1111,7 @@ class AboodControlBot:
             with open(STATE_FILE, "w", encoding="utf-8") as f:
                 json.dump({
                     "bot_engine_mode": self.bot_engine_mode,
+                    "portable_runtime": {k: getattr(self, k) for k in ('base_amount', 'global_steps', 'pair_steps', 'max_locked_pairs', 'max_concurrent_trades', 'martingale_enabled', 'fast_mode')},
                     "sig_base_amount": self.sig_base_amount,
                     "sig_mtg_steps": self.sig_mtg_steps,
                     "sig_mtg_multiplier": self.sig_mtg_multiplier,
@@ -1254,7 +1272,7 @@ class AboodControlBot:
             self.limit_start_balance = None
             log("LIMIT_PROFIT", f"🎯 تم الوصول إلى حد الربح الفعلي! البداية: ${format_money(start_b)} -> الحالي: ${format_money(current_bal)} (+${format_money(net_diff)})")
             asyncio.create_task(self.send_admin(
-                f"🎯 <b>تم الوصول إلى حد الربح — تم إيقاف التداول والتدبيل والصفقات فورًا ✅</b>\n"
+                f"🎯 <b>بلغت حد الربح؛ توقفت الأوامر الجديدة. يكفي اليوم، ولا حاجة لصفقة إضافية.</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"💰 <b>رصيد بدء التداول:</b> <code>${format_money(start_b)}</code>\n"
                 f"💵 <b>الرصيد الفعلي الحالي:</b> <code>${format_money(current_bal)}</code>\n"
@@ -1269,7 +1287,7 @@ class AboodControlBot:
             self.limit_start_balance = None
             log("LIMIT_LOSS", f"🛑 تم الوصول إلى حد الخسارة الفعلي! البداية: ${format_money(start_b)} -> الحالي: ${format_money(current_bal)} (-${format_money(abs(net_diff))})")
             asyncio.create_task(self.send_admin(
-                f"🛑 <b>تم الوصول إلى حد الخسارة — تم إيقاف التداول والتدبيل والصفقات فورًا ⚠️</b>\n"
+                f"🛑 <b>بلغت حد الخسارة؛ توقفت الأوامر الجديدة. خذ استراحة، ولا ترفع المبلغ لتعويض الخسارة.</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"💰 <b>رصيد بدء التداول:</b> <code>${format_money(start_b)}</code>\n"
                 f"💵 <b>الرصيد الفعلي الحالي:</b> <code>${format_money(current_bal)}</code>\n"
@@ -2292,7 +2310,7 @@ class AboodControlBot:
                     [{"text": "🔬 المحلل", "callback_data": "menu_analyzer"}, {"text": "📢 نشر التقرير", "callback_data": "stats_publish"}],
                     [{"text": "🗑 تصفير إحصائيات الخدمة", "callback_data": f"stats_reset_{cur_view}"}], back]
         elif section == 'control':
-            rows = [[accounts_btn, mode_btn], [limits_btn, boost_btn], back]
+            rows = [[accounts_btn, mode_btn], [limits_btn, boost_btn], [{"text": "💾 حفظ واستعادة الإعدادات", "callback_data": "prefs_menu"}], back]
         elif section == 'service':
             rows = [[cur_svc_toggle], *svc_specific_rows, [p_filt_toggle_btn, p_filt_set_btn],
                     [{"text": "↩ الخدمات", "callback_data": "compact_services"}]]
@@ -3574,6 +3592,139 @@ class AboodControlBot:
     MANUAL_MINUTES = (1, 2, 3, 4, 5, 10, 15)
     JOKER1M_LATE_WINDOW = 8.0
 
+    PROFILE_NUMBERS = {
+        'base_amount': (1, 1e8), 'sig_base_amount': (1, 1e8), 'future_base_amount': (1, 1e8),
+        'jocker_base_amount': (1, 1e8), 'jocker1m_base_amount': (1, 1e8),
+        'global_steps': (0, 20), 'pair_steps': (0, 20), 'max_locked_pairs': (1, 10), 'max_concurrent_trades': (1, 10),
+        'profit_limit': (0, 1e8), 'loss_limit': (0, 1e8), 'future_entry_delay': (-3, 30),
+        'jocker_entry_delay': (-3, 30), 'jocker1m_entry_delay': (-3, 30),
+        'sig_mtg_steps': (0, 20), 'future_mtg_steps': (0, 20), 'jocker_mtg_steps': (0, 20), 'jocker1m_mtg_steps': (0, 20),
+        'sig_mtg_multiplier': (.1, 20), 'future_mtg_multiplier': (.1, 20), 'jocker_mtg_multiplier': (.1, 20), 'jocker1m_mtg_multiplier': (.1, 20),
+    }
+    PROFILE_FLAGS = ('limits_enabled', 'strict_chess_enabled', 'sixth_candle_enabled', 'martingale_enabled', 'fast_mode')
+    PROFILE_SERVICES = ('CHESS', 'SIGNALS', 'FUTURE', 'JOCKER15M', 'JOCKER1M_1M', 'EXPLOITS')
+
+    def _validate_preferences(self, doc):
+        if not isinstance(doc, dict) or doc.get('version') != 1:
+            raise ValueError('profile version')
+        settings, manual = doc['settings'], doc['manual']
+        def num(value, lo, hi, integer=False):
+            if type(value) not in (int, float) or not math.isfinite(value) or not lo <= value <= hi or (integer and int(value) != value):
+                raise ValueError('bad preference')
+            return int(value) if integer else float(value)
+        def flag(value):
+            if type(value) is not bool:
+                raise ValueError('bad flag')
+            return value
+        checked = {k: num(settings[k], *bounds, integer=('_steps' in k or k in ('max_locked_pairs', 'max_concurrent_trades')))
+                   for k, bounds in self.PROFILE_NUMBERS.items()}
+        if checked['max_concurrent_trades'] > checked['max_locked_pairs']:
+            raise ValueError('concurrency')
+        checked.update({k: flag(settings[k]) for k in self.PROFILE_FLAGS})
+        for field in ('svc_enabled','svc_payout_filter_enabled','svc_min_payout'):
+            checked[field] = {key: num(settings[field][key], 0, 100, integer=True) if field == 'svc_min_payout' else flag(settings[field][key]) for key in self.PROFILE_SERVICES}
+        clean_manual = {'amount': num(manual['amount'], 1, 1e8), 'payout': num(manual['payout'], 0, 100, True),
+                        'slots': num(manual['slots'], 1, 100, True), 'delay': num(manual['delay'], 0, 30),
+                        'filter': flag(manual['filter']), 'cooldown_enabled': flag(manual['cooldown_enabled'])}
+        return {'version': 1, 'settings': checked, 'manual': clean_manual}
+
+    def _capture_preferences(self):
+        opts = {k: getattr(self, k) for k in (*self.PROFILE_NUMBERS, *self.PROFILE_FLAGS)}
+        for field in ('svc_enabled','svc_payout_filter_enabled','svc_min_payout'):
+            src = getattr(self, field)
+            opts[field] = {k: src.get(k, self.min_payout if field == 'svc_min_payout' else False) for k in self.PROFILE_SERVICES}
+        manual = dict(zip(('amount','payout','slots','delay','filter'), self._manual_config()))
+        manual['cooldown_enabled'] = self._manual_cooldown_enabled()
+        return self._validate_preferences({'version': 1, 'settings': opts, 'manual': manual})
+
+    def _write_preferences(self):
+        data = self._capture_preferences()
+        folder = os.path.dirname(os.path.abspath(PREFERENCES_FILE))
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=folder, delete=False) as f:
+                temp = f.name
+                json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp, PREFERENCES_FILE)
+        finally:
+            if temp and os.path.exists(temp):
+                os.unlink(temp)
+
+    def _restore_preferences(self):
+        if self.is_running or self.active_trades or self.manual_pending:
+            raise RuntimeError('busy')
+        with open(PREFERENCES_FILE, encoding='utf-8') as f:
+            doc = self._validate_preferences(json.loads(f.read(65537)))
+        opts, manual = doc['settings'], doc['manual']
+        for k, value in opts.items():
+            if isinstance(value, dict):
+                getattr(self, k).update(value)
+            else:
+                setattr(self, k, value)
+        cfg = self.get_active_account()['cfg']
+        for service, prefix in (('CHESS',''),('SIGNALS','sig_'),('FUTURE','future_'),('JOCKER15M','jocker_'),('JOCKER1M_1M','jocker1m_')):
+            cfg['base_amounts'][service] = opts[prefix + 'base_amount']
+            cfg['mtg_steps'][service] = opts[prefix + 'mtg_steps'] if prefix else opts['global_steps']
+            if prefix:
+                cfg['mtg_mult'][service] = opts[prefix + 'mtg_multiplier']
+        cfg['base_amounts']['EXPLOITS'] = self.exploit_base_amount = manual['amount']
+        cfg['manual_settings'] = {k: v for k, v in manual.items() if k != 'amount'}
+        cfg['services'].update(opts['svc_enabled'])
+        for k in ('limits_enabled','profit_limit','loss_limit'):
+            cfg[k] = opts[k]
+        self.manual_panel = self.manual_amount_context = None
+        self.awaiting_input = None
+        self.full_reset_to_scanning('إيقاف قبل تطبيق الإعدادات المستعادة')
+        self._save_accounts_storage()
+        self._save_bot_state()
+
+    async def _preferences_click(self, action, msg_id):
+        note = ''
+        try:
+            if action == 'prefs_save':
+                self._write_preferences()
+                note = 'تم حفظ لقطة الإعدادات في ملف على الخادم؛ حلّت محل النسخة المحفوظة السابقة.'
+            elif action == 'prefs_restore_confirm':
+                confirmation = self._preferences_confirmation
+                self._preferences_confirmation = None
+                if not confirmation or confirmation[:2] != (msg_id, self._manual_risk_key()) or time.monotonic() > confirmation[2]:
+                    raise ValueError('stale confirmation')
+                self._restore_preferences()
+                note = 'تم تطبيق الإعدادات على الحساب النشط. التداول ما زال متوقفًا.'
+        except FileNotFoundError:
+            note = 'لم يُعثر على ملف الإعدادات أو مجلد الحفظ. احفظ نسخة على مساحة تخزين متاحة أولًا.'
+        except RuntimeError:
+            note = 'أوقف التداول وانتظر انتهاء الصفقات قبل الاستعادة.'
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            note = 'تعذّر حفظ الإعدادات أو قراءة الملف؛ تأكّد من صلاحية القيم ومساحة الحفظ.'
+        keyboard = [[{'text': '💾 حفظ الإعدادات الحالية', 'callback_data': 'prefs_save'}],
+                    [{'text': '↩ استعادة للحساب النشط', 'callback_data': 'prefs_restore'}]]
+        if action == 'prefs_restore':
+            self._preferences_confirmation = (msg_id, self._manual_risk_key(), time.monotonic() + 120)
+            name = html.escape(str(self.get_active_account().get('name','')))
+            note = f'سيُستبدل ضبط الحساب <b>{name}</b> بالإعدادات المحفوظة، دون تغيير الجلسة أو تشغيل التداول.'
+            keyboard = [[{'text':'تأكيد الاستعادة','callback_data':'prefs_restore_confirm'}],
+                        [{'text':'رجوع','callback_data':'prefs_menu'}]]
+        keyboard.append([{'text':'↩ الرئيسية','callback_data':'cmd_status'}])
+        await self.tg_api('editMessageText', {'chat_id': ADMIN_CHAT_ID, 'message_id': msg_id, 'parse_mode':'HTML',
+            'text':'💾 <b>حفظ واستعادة الضبط</b>\nنسخة واحدة مشتركة بين الحسابات. لا تتضمن جلسات أو أرصدة أو أوامر.\n' + note,
+            'reply_markup':{'inline_keyboard':keyboard}})
+
+    def _risk_note(self, key, text, interval=180):
+        key = (*self._manual_risk_key(), key)
+        now = time.monotonic()
+        if now - self._risk_note_times.get(key, -math.inf) >= interval:
+            self._risk_note_times[key] = now
+            asyncio.create_task(self.send_admin(text))
+
+    def _manual_risk_key(self):
+        return (self.get_active_account().get('uid'), self.is_demo_mode)
+
+    def _manual_cooldown_enabled(self):
+        return bool(self.get_active_account().get('cfg', {}).get('manual_settings', {}).get('cooldown_enabled', False))
+
     def _manual_market_pairs(self):
         return sorted((a for a in self.open_assets if self._is_manual_fx(a)),
                       key=lambda a: (-self.payouts.get(a, -1), a))
@@ -3606,6 +3757,9 @@ class AboodControlBot:
             return 'تغيّر الحساب أو الاتصال. افتح اللوحة مجددًا.'
         if not self.is_running or not self.ws or not self.authenticated or self._connection_auth_frame != self.auth_frame:
             return 'ابدأ التداول من الرئيسية وتأكد من اتصال الحساب.'
+        remaining_pause = self._manual_cooldowns.get(self._manual_risk_key(), 0) - time.monotonic()
+        if remaining_pause > 0:
+            return f'استراحة حماية اليدوي: {math.ceil(remaining_pause)} ثانية متبقية.'
         if not self._is_manual_fx(asset) or asset not in self.open_assets:
             return 'الزوج غير متاح الآن في السوق العادي.'
         _, payout, slots, _, filtered = self._manual_config()
@@ -3642,7 +3796,8 @@ class AboodControlBot:
             rows = [[btn('▶ لوحة الدخول', 'trade')],
                     [btn(f'💵 ${amount:g}', 'amount'), btn(f'⏱ {delay:g} ث', 'delay')],
                     [btn(f'📈 العائد {payout}%', 'payout'), btn(f'🎚 التزامن {slots}', 'slots')],
-                    [btn('تعطيل فلتر العائد' if filtered else 'تفعيل فلتر العائد', 'filter')]]
+                    [btn('تعطيل فلتر العائد' if filtered else 'تفعيل فلتر العائد', 'filter')],
+                    [btn('⏸ استراحة الخسارة: ' + ('مفعّلة' if self._manual_cooldown_enabled() else 'متوقفة'), 'cooldown')]]
             if self.manual_pending:
                 rows.append([btn(f'✕ إلغاء المؤجلة ({len(self.manual_pending)})', 'cancel')])
             rows.append([{'text': '↩ الرئيسية', 'callback_data': 'cmd_status'}])
@@ -3704,9 +3859,14 @@ class AboodControlBot:
             return
         action = parts[2]
         asset, minutes = panel['asset'], panel['minutes']
-        if action in ('trade', 'settings', 'filter', 'cancel'):
+        if action in ('trade', 'settings', 'filter', 'cancel', 'cooldown'):
             note = ''
-            if action == 'filter':
+            if action == 'cooldown':
+                cfg = self.get_active_account()['cfg'].setdefault('manual_settings', {})
+                cfg['cooldown_enabled'] = not self._manual_cooldown_enabled()
+                self._save_accounts_storage()
+                note = 'الاستراحة الاختيارية: دقيقتان بعد خسارة يدوية مؤكدة. لا تُلغي أي استراحة بدأت بالفعل.'
+            elif action == 'filter':
                 cfg = self.get_active_account()['cfg'].setdefault('manual_settings', {})
                 cfg['filter'] = not self._manual_config()[4]
                 self._save_accounts_storage()
@@ -4058,6 +4218,11 @@ class AboodControlBot:
                             await self._manual_callback(data, msg_id, cq['id'])
                             continue
                         self.manual_panel = None
+                        if data in ('prefs_menu','prefs_save','prefs_restore','prefs_restore_confirm'):
+                            self.awaiting_input = None
+                            asyncio.create_task(self.tg_api('answerCallbackQuery', {'callback_query_id': cq['id']}, retries=1))
+                            await self._preferences_click(data, msg_id)
+                            continue
                         if data in ('compact_services', 'compact_control', 'compact_reports', 'compact_service'):
                             self.awaiting_input = None
                             asyncio.create_task(self.tg_api('answerCallbackQuery', {'callback_query_id': cq['id']}, req_timeout=5, retries=1))
@@ -6398,7 +6563,10 @@ class AboodControlBot:
 
         # حماية حد الخسارة قبل التنفيذ
         rem_loss = self.get_remaining_loss_allowance()
-        if rem_loss is not None and rem_loss > 0 and amount > (rem_loss + 1e-6):
+        if rem_loss is not None and amount > (rem_loss + 1e-6):
+            if self.active_trades:
+                self._risk_note("loss_guard", "🛑 لم يُرسل أمر جديد: المبلغ يتجاوز هامش الخسارة المتبقي. انتظر إغلاق الصفقات المفتوحة ولا تطارد التعويض.")
+                return False
             log("LIMIT_GUARD", f"🛑 إيقاف الدخول لأن مبلغ الصفقة (${amount}) يتجاوز المتبقي من حد الخسارة (${rem_loss:.2f})")
             self.is_running = False
             self.full_reset_to_scanning("تجاوز مبلغ الصفقة لحد الخسارة المتبقي")
@@ -6532,8 +6700,16 @@ class AboodControlBot:
                 f"⌛ <b>{trade['duration_sec']//60} دقيقة</b>\n"
                 f"<i>{'وقت فتح المنصة' if broker_time is not None else 'وقت إرسال الأمر'} · {'Demo' if self.is_demo_mode else 'Live'}</i>")
         trade['signal_uid'] = self.enqueue_new_signal(card)
+        self._risk_note('manual_entry', '🌿 خذ نفسًا. التزم بالمبلغ الذي اخترته مسبقًا، ولا تستعجل صفقة ثانية.')
 
     def _manual_close_card(self, trade, result=None):
+        if result == 'LOSS':
+            if self._manual_cooldown_enabled():
+                self._manual_cooldowns[self._manual_risk_key()] = time.monotonic() + 120
+                self.manual_pending.clear()
+                self._risk_note('manual_pause', '⏸ استراحة حماية: توقف الدخول اليدوي دقيقتين، وأُلغيت الطلبات التي لم تُرسل.', interval=120)
+            else:
+                self._risk_note('manual_loss', '🌿 لا يلزم تعويض الخسارة الآن. ابتعد قليلًا عن الشاشة قبل أي قرار جديد.')
         uid = trade.get('signal_uid')
         if uid is None:
             log('MANUAL_UNCONFIRMED', trade['asset'])
@@ -6618,7 +6794,7 @@ class AboodControlBot:
             log("SVC_WIN_GOAL", f"🎯 ربح صفقة [{label_ar}] -> المتبقي للهدف: {cur_rem}")
             if cur_rem <= 0:
                 self.svc_enabled[svc_code] = False
-                acc = self._get_target_cfg_account()
+                acc = self.get_active_account()
                 acc.setdefault("cfg", {}).setdefault("services", {})[svc_code] = False
                 q_ref.clear()
                 self.refresh_mode_state()
@@ -6628,7 +6804,7 @@ class AboodControlBot:
                 asyncio.create_task(self.send_admin(
                     f"🎯 <b>تم تحقيق حد الصفقات الرابحة لخدمة {label_ar} بنجاح ✅</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"🏆 تم الوصول إلى <b>0</b> صفقات متبقية، وتم <b>إيقاف خدمة {label_ar}</b> تلقائيًا.",
+                    f"🏆 تم الوصول إلى <b>0</b> صفقات متبقية، وتم <b>إيقاف خدمة {label_ar}</b> تلقائيًا. يكفي إلى هنا؛ خذ استراحة.",
                     self.build_main_keyboard()
                 ))
         else:
@@ -7050,13 +7226,15 @@ class AboodControlBot:
             # 2.9) تنفيذ إشارات قناة Jocker15M (السوق الحقيقي EURUSD فقط — منع OTC وإبلاغ أخطاء المنصة)
             # ========================================================
             if self.jocker_pending_queue and self.is_running and self.svc_enabled.get("JOCKER15M", False):
-                due_jockers = [j for j in self.jocker_pending_queue if now_utc >= (j["entry_epoch_utc"] + self.jocker_entry_delay)]
+                due_jockers = [j for j in self.jocker_pending_queue if time.time() >= (j["entry_epoch_utc"] + self.jocker_entry_delay)]
                 for j_item in due_jockers:
-                    if j_item in self.jocker_pending_queue:
-                        self.jocker_pending_queue.remove(j_item)
                     if not self.is_running or self.check_and_enforce_limits():
                         break
-                    if (time.time() - j_item["entry_epoch_utc"]) > 10.0:
+                    expired = time.time() - j_item['entry_epoch_utc'] > 10.0
+                    if not expired and (not self.ws or not self.authenticated or self._connection_auth_frame != self.auth_frame):
+                        continue
+                    self.jocker_pending_queue.remove(j_item)
+                    if expired:
                         log("JOCKER_LATE", f"تجاهل إشارة Jocker15M متأخرة: {j_item['entry_time_utc3_str']}")
                         self.enqueue_signal_reply(j_item.get("signal_uid"), "⚠️ لم يُرسل أمر 15M: فات وقت الدخول.")
                         continue
@@ -7747,10 +7925,10 @@ class AboodControlBot:
         user = str(username or "").strip().lstrip("@").casefold()
         for source, target, pending, parser, max_late in (
             ("JOCKER1M_1M", self.jocker1m_chat_id, self.jocker1m_pending_queue, parse_jocker1m_signal, self.JOKER1M_LATE_WINDOW),
-            ("JOCKER15M", self.jocker_chat_id, self.jocker_pending_queue, parse_jocker15m_signal, 5),
+            ("JOCKER15M", self.jocker_chat_id, self.jocker_pending_queue, parse_jocker15m_signal, 10),
         ):
             target = str(target or "").strip()
-            if not target or not self.svc_enabled.get(source, False):
+            if not target or (source != "JOCKER15M" and not self.svc_enabled.get(source, False)):
                 continue
             if target.lstrip("-").isdigit():
                 matched = cid == self._normalize_chat_id_key(target)
@@ -7787,12 +7965,13 @@ class AboodControlBot:
                     f"🏛 <code>{html.escape(item['raw_pair'])}</code>\n"
                     f"⏰ <code>{item['entry_time_utc3_str']}</code> [UTC+3]\n"
                     f"🎯 {item['direction'].upper()} | Expiry {item['duration_label']}")
-            trade_queued = self.is_running and in_entry_window
+            enabled = self.svc_enabled.get(source, False)
+            trade_queued = self.is_running and enabled and in_entry_window
             if source == "JOCKER15M":
                 if not in_entry_window:
                     card += "\n⚠️ للنشر فقط: توقيت الإشارة خارج نافذة تنفيذ الدخول."
-                elif not self.is_running:
-                    card += "\nℹ️ للنشر فقط: التداول متوقف."
+                elif not enabled or not self.is_running:
+                    card += "\nℹ️ للنشر فقط: خدمة 15M أو التداول متوقف."
                 else:
                     card += "\n🕒 مجدولة للدخول؛ بانتظار وقت الإشارة."
             item["signal_uid"] = self.enqueue_new_signal(card)
@@ -7862,7 +8041,7 @@ class AboodControlBot:
                         if not txt:
                             return
                         chat = await event.get_chat()
-                        cid = str(getattr(chat, "id", ""))
+                        cid = str(getattr(chat, "id", None) or event.chat_id or "")
                         uname = str(getattr(chat, "username", "") or "").strip().lstrip("@").lower()
                         ch_title = (getattr(chat, "title", None) or getattr(chat, "username", None) or "").strip()
 
