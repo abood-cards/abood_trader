@@ -34,11 +34,11 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "ضع_توكن_بوت_تل�
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "ضع_رقم_الآيدي_الخاص_بك_هنا")
 OUTPUT_CHANNEL_VARS = {
     'CHESS': 'CHESS_OUTPUT_CHANNEL_ID', 'JOCKER1M_1M': 'JOCKER1M_OUTPUT_CHANNEL_ID',
-    'JOCKER15M': 'JOCKER15M_OUTPUT_CHANNEL_ID', 'FUTURE': 'FUTURE_OUTPUT_CHANNEL_ID',
+    'JOCKER5M': 'JOCKER5M_OUTPUT_CHANNEL_ID', 'JOCKER15M': 'JOCKER15M_OUTPUT_CHANNEL_ID', 'FUTURE': 'FUTURE_OUTPUT_CHANNEL_ID',
     'EXPLOITS': 'MANUAL_OUTPUT_CHANNEL_ID', 'SIGNALS': 'SIGNALS_OUTPUT_CHANNEL_ID',
 }
 DEFAULT_OUTPUT_CHANNELS = {
-    'CHESS':'-1004457492083', 'JOCKER1M_1M':'-1005997698022', 'JOCKER15M':'-1005625117495',
+    'CHESS':'-1004457492083', 'JOCKER1M_1M':'-1005997698022', 'JOCKER5M':'-1005723849523', 'JOCKER15M':'-1005625117495',
     'FUTURE':'-1005927334996', 'EXPLOITS':'-1005808148907',
 }
 SignalID = tuple[str, int]
@@ -614,6 +614,22 @@ def parse_jocker15m_signal(text: str, now_utc3: datetime) -> dict | None:
     return None
 
 
+def parse_jocker5m_signal(text: str, now: datetime) -> dict | None:
+    lines = _card_lines(text)
+    if len(lines) < 5 or not re.fullmatch(r'[《》«»\s]*JOKER\s+5\s*M[《》«»\s]*', lines[0], re.I):
+        return None
+    pair, direction, clock, duration = map(_card_field, lines[1:5])
+    item = _signal_from_fields(pair, clock, duration, direction, now)
+    if not item or item['po_symbol'] != 'EURUSD' or item['duration_sec'] != 300:
+        return None
+    delta = item['entry_epoch_utc'] - now.timestamp()
+    if delta < -18 * 3600:
+        item['entry_epoch_utc'] += 86400
+    elif delta > 18 * 3600:
+        item['entry_epoch_utc'] -= 86400
+    return item
+
+
 def parse_future_signals_batch(text: str, now_utc3: datetime) -> list[dict]:
     """Accept compact lists and multiline cards; never roll a past time into tomorrow."""
     if not text:
@@ -761,20 +777,20 @@ class AboodControlBot:
             "CHESS": True,
             "SIGNALS": False,
             "FUTURE": False,
-            "JOCKER15M": False,
+            "JOCKER15M": False, "JOCKER5M": False,
             "JOCKER1M_1M": False,
             "EXPLOITS": False,
         }
         self.svc_payout_filter_enabled = {
             "CHESS": True,
                         "FUTURE": False,
-            "JOCKER15M": False,
+            "JOCKER15M": False, "JOCKER5M": False,
             "EXPLOITS": True,
         }
         self.svc_min_payout = {
             "CHESS": 90,
                         "FUTURE": 80,
-            "JOCKER15M": 80,
+            "JOCKER15M": 80, "JOCKER5M": 80,
             "JOCKER1M_1M": 80,
             "EXPLOITS": 85,
         }
@@ -817,6 +833,17 @@ class AboodControlBot:
         self.jocker_entry_delay = 0.0
         self.jocker_chat_id = os.getenv("JOCKER15M_CHAT_ID", "-1003386981622").strip()
         self.jocker_pending_queue = []
+        self.jocker5m_pending_queue = []
+        self.jocker5m_chat_id = os.getenv('JOCKER5M_CHAT_ID', '-1005616732949').strip()
+        self.jocker5m_base_amount, self.jocker5m_mtg_steps, self.jocker5m_mtg_multiplier = 1.0, 1, 2.0
+        self.jocker5m_entry_delay = 0.0
+        self.jocker5m_win_limit_enabled = False
+        self.jocker5m_win_target_total = self.jocker5m_win_remaining = 4
+        self.jocker5m_loss_penalty = 3
+        self.jocker5m_stats_date = datetime.now(TZ_UTC3).strftime('%Y-%m-%d')
+        self.jocker5m_daily_records = []
+        self.jocker5m_total_turnover = 0.0
+        self._joker_slots = OrderedDict()
         self.jocker_recent_ids = set()
         self.jocker_stats_date = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
         self.jocker_daily_records = []
@@ -1123,17 +1150,25 @@ class AboodControlBot:
                 for key in ('base_amount', 'global_steps', 'pair_steps', 'max_locked_pairs', 'max_concurrent_trades', 'martingale_enabled', 'fast_mode'):
                     if key in st.get('portable_runtime', {}):
                         setattr(self, key, type(getattr(self, key))(st['portable_runtime'][key]))
+                for key, value in st.get('joker5', {}).items():
+                    if key in self.JOKER5_STATE and type(value) is type(getattr(self, key)):
+                        setattr(self, key, value)
                 saved_view = str(st.get("selected_service_view", self.bot_engine_mode)).upper()
                 if saved_view in self.svc_enabled:
                     self.selected_service_view = saved_view
         except Exception as e:
             log("STATE_WARN", f"تعذر قراءة ملف الحالة: {e}")
 
+    JOKER5_STATE = ('jocker5m_base_amount','jocker5m_mtg_steps','jocker5m_mtg_multiplier','jocker5m_entry_delay',
+                    'jocker5m_win_limit_enabled','jocker5m_win_target_total','jocker5m_win_remaining','jocker5m_loss_penalty',
+                    'jocker5m_stats_date','jocker5m_daily_records','jocker5m_total_turnover')
+
     def _save_bot_state(self):
         try:
             with open(STATE_FILE, "w", encoding="utf-8") as f:
                 json.dump({
                     "bot_engine_mode": self.bot_engine_mode,
+                    "joker5": {k:getattr(self,k) for k in self.JOKER5_STATE},
                     "portable_runtime": {k: getattr(self, k) for k in ('base_amount', 'global_steps', 'pair_steps', 'max_locked_pairs', 'max_concurrent_trades', 'martingale_enabled', 'fast_mode')},
                     "sig_base_amount": self.sig_base_amount,
                     "sig_mtg_steps": self.sig_mtg_steps,
@@ -1480,7 +1515,7 @@ class AboodControlBot:
                 "CHESS": 1.0,
                 "SIGNALS": 1.0,
                 "FUTURE": 1.0,
-                "JOCKER15M": 1.0,
+                "JOCKER15M": 1.0, "JOCKER5M": 1.0,
                 "JOCKER1M_1M": 1.0,
                 "EXPLOITS": 1.0,
             },
@@ -1488,14 +1523,14 @@ class AboodControlBot:
                 "CHESS": 4,
                 "SIGNALS": 2,
                 "FUTURE": 1,
-                "JOCKER15M": 1,
+                "JOCKER15M": 1, "JOCKER5M": 1,
                 "EXPLOITS": 1,
             },
             "mtg_mult": {
                 "CHESS": 2.0,
                 "SIGNALS": 2.0,
                 "FUTURE": 2.0,
-                "JOCKER15M": 2.0,
+                "JOCKER15M": 2.0, "JOCKER5M": 2.0,
                 "EXPLOITS": 2.0,
             },
             "services": {"CHESS": True, "SIGNALS": False, "FUTURE": False,
@@ -1629,7 +1664,7 @@ class AboodControlBot:
         self.limit_start_balance = None
         self.reset_boost_state(reset_peak=True)
         self.full_reset_to_scanning("تغيير الحساب أو وضع التداول")
-        for queue in (self.future_pending_queue, self.jocker1m_pending_queue, self.jocker_pending_queue, self.exploit_pending_queue):
+        for queue in (self.future_pending_queue, self.jocker1m_pending_queue, self.jocker_pending_queue, self.jocker5m_pending_queue, self.exploit_pending_queue):
             queue.clear()
         self._sync_active_auth_frame()
 
@@ -1741,6 +1776,10 @@ class AboodControlBot:
             self.future_stats_date = today_s
             self.future_daily_records.clear()
             self.future_total_turnover = 0.0
+        elif sc == "JOCKER5M":
+            self.jocker5m_stats_date = today_s
+            self.jocker5m_daily_records.clear()
+            self.jocker5m_total_turnover = 0.0
         elif sc == "JOCKER15M":
             self.jocker_stats_date = today_s
             self.jocker_daily_records.clear()
@@ -1784,6 +1823,16 @@ class AboodControlBot:
                 self.future_daily_records.clear()
                 self.future_total_turnover = 0.0
             self.future_daily_records.append({
+                "pair": pair_name,
+                "result": "WIN" if is_win else "LOSS",
+                "step": attempt_num
+            })
+        elif trade_source == "JOCKER5M":
+            if today_str != self.jocker5m_stats_date:
+                self.jocker5m_stats_date = today_str
+                self.jocker5m_daily_records.clear()
+                self.jocker5m_total_turnover = 0.0
+            self.jocker5m_daily_records.append({
                 "pair": pair_name,
                 "result": "WIN" if is_win else "LOSS",
                 "step": attempt_num
@@ -1856,6 +1905,10 @@ class AboodControlBot:
             records = self.future_daily_records
             turnover_val = self.future_total_turnover
             title_badge = "🗓️ إحصائيات الإشارات المستقبلية (Future)"
+        elif src == "JOCKER5M":
+            records = self.jocker5m_daily_records
+            turnover_val = self.jocker5m_total_turnover
+            title_badge = "🃏 إحصائيات Jocker5M"
         elif src == "JOCKER15M":
             records = self.jocker_daily_records
             turnover_val = self.jocker_total_turnover
@@ -2014,6 +2067,8 @@ class AboodControlBot:
             orig = self.pulse_base_amount
         elif src == "FUTURE":
             orig = self.future_base_amount
+        elif src == "JOCKER5M":
+            orig = self.jocker5m_base_amount
         elif src == "JOCKER15M":
             orig = self.jocker_base_amount
         elif src == "JOCKER1M_1M":
@@ -2029,13 +2084,15 @@ class AboodControlBot:
     def get_trade_ladder(self, custom_base: float | None = None, source: str | None = None) -> list[float]:
         src = source or self.bot_engine_mode
         active_base = custom_base if custom_base is not None else self.get_current_entry_base(source=src)
-        if src in ("SIGNALS", "PULSE", "FUTURE", "JOCKER15M", "JOCKER1M_1M", "EXPLOITS"):
+        if src in ("SIGNALS", "PULSE", "FUTURE", "JOCKER5M", "JOCKER15M", "JOCKER1M_1M", "EXPLOITS"):
             if src == "SIGNALS":
                 steps_cfg, mult_cfg = self.sig_mtg_steps, self.sig_mtg_multiplier
             elif src == "PULSE":
                 steps_cfg, mult_cfg = self.pulse_mtg_steps, self.pulse_mtg_multiplier
             elif src == "FUTURE":
                 steps_cfg, mult_cfg = self.future_mtg_steps, self.future_mtg_multiplier
+            elif src == "JOCKER5M":
+                steps_cfg, mult_cfg = self.jocker5m_mtg_steps, self.jocker5m_mtg_multiplier
             elif src == "JOCKER15M":
                 steps_cfg, mult_cfg = self.jocker_mtg_steps, self.jocker_mtg_multiplier
             elif src == "JOCKER1M_1M":
@@ -2083,7 +2140,7 @@ class AboodControlBot:
     def refresh_mode_state(self):
         if self.active_trades:
             self.mode = "IN_TRADE"
-        elif self.locked_candidates or self.sig_pending_queue or self.pulse_pending_signal or self.future_pending_queue or self.jocker_pending_queue or self.jocker1m_pending_queue:
+        elif self.locked_candidates or self.sig_pending_queue or self.pulse_pending_signal or self.future_pending_queue or self.jocker_pending_queue or self.jocker5m_pending_queue or self.jocker1m_pending_queue:
             self.mode = "LOCKED"
         else:
             self.mode = "SCANNING"
@@ -2105,9 +2162,9 @@ class AboodControlBot:
             log('CHANNEL_CONFIG', 'توجد وجهات مكررة؛ عُطّل النشر إلى الوجهات المشتركة')
         return {k:v for k,v in destinations.items() if v not in invalid}
 
-    CHANNEL_LABELS = {'CHESS':'الشطرنج', 'JOCKER1M_1M':'الجوكر 1M', 'JOCKER15M':'الجوكر 15M',
+    CHANNEL_LABELS = {'CHESS':'الشطرنج', 'JOCKER1M_1M':'الجوكر 1M', 'JOCKER5M':'الجوكر 5M', 'JOCKER15M':'الجوكر 15M',
                       'FUTURE':'المستقبلية', 'EXPLOITS':'الدخول اليدوي', 'SIGNALS':'الإشارات الخارجية'}
-    JOKER_SOURCES = {'JOCKER1M_1M':'jocker1m_chat_id', 'JOCKER15M':'jocker_chat_id'}
+    JOKER_SOURCES = {'JOCKER1M_1M':'jocker1m_chat_id', 'JOCKER15M':'jocker_chat_id', 'JOCKER5M':'jocker5m_chat_id'}
 
     @staticmethod
     def _channel_ref(raw, *, output=False):
@@ -2162,7 +2219,7 @@ class AboodControlBot:
             self.output_channels[source] = value
         else:
             setattr(self, self.JOKER_SOURCES[source], value)
-            queue = self.jocker1m_pending_queue if source == 'JOCKER1M_1M' else self.jocker_pending_queue
+            queue = self._joker_queue(source)
             queue.clear()
             self.refresh_mode_state()
 
@@ -2266,7 +2323,7 @@ class AboodControlBot:
         self.sig_pending_queue.clear()
         self.pulse_pending_signal = None
         if "إيقاف" in reason or "حد" in reason:
-            for queue in (self.future_pending_queue, self.jocker1m_pending_queue, self.jocker_pending_queue, self.exploit_pending_queue):
+            for queue in (self.future_pending_queue, self.jocker1m_pending_queue, self.jocker_pending_queue, self.jocker5m_pending_queue, self.exploit_pending_queue):
                 queue.clear()
         self.active_trades.clear()
         self.global_step_index = 0
@@ -2287,7 +2344,7 @@ class AboodControlBot:
             "CHESS": "♟ الشطرنج",
             "SIGNALS": "📡 الإشارات الخارجية",
             "FUTURE": "🗓️ المستقبلية",
-            "JOCKER15M": "🃏 Jocker15M",
+            "JOCKER5M": "🃏 Jocker5M", "JOCKER15M": "🃏 Jocker15M",
             "JOCKER1M_1M": "🃏 Jocker1M",
             "EXPLOITS": "🕳️ الثغرات",
         }
@@ -2336,7 +2393,13 @@ class AboodControlBot:
             "callback_data": "menu_boost"
         }
 
-        if cur_view == "JOCKER15M":
+        if cur_view == 'JOCKER5M':
+            svc_specific_rows = [
+                [{'text': f'💵 ${self.jocker5m_base_amount:g} · تدبيل {self.jocker5m_mtg_steps} ×{self.jocker5m_mtg_multiplier:g}', 'callback_data':'five_money'}],
+                [{'text': f'⏱ تأخير {self.jocker5m_entry_delay:g} ث', 'callback_data':'five_delay'}, {'text': f'🎯 الهدف {self.jocker5m_win_remaining}/{self.jocker5m_win_target_total}', 'callback_data':'five_goal'}],
+                [{'text': 'تشغيل/إيقاف هدف الربح', 'callback_data':'five_toggle'}, {'text':f'📋 الجدول ({len(self.jocker5m_pending_queue)})', 'callback_data':'five_queue'}],
+            ]
+        elif cur_view == "JOCKER15M":
             jmult_lbl = f"×{cur_mlt:g}" + (" (ثابت)" if cur_mlt == 1 else "")
             svc_specific_rows = [
                 [
@@ -2470,7 +2533,7 @@ class AboodControlBot:
         back = [{"text": "↩ الرئيسية", "callback_data": "cmd_status"}]
         if section == 'services':
             rows = [[mk_svc_btn("CHESS"), mk_svc_btn("FUTURE")],
-                    [mk_svc_btn("JOCKER1M_1M"), mk_svc_btn("JOCKER15M")], [mk_svc_btn("SIGNALS")], back]
+                    [mk_svc_btn("JOCKER1M_1M"), mk_svc_btn("JOCKER15M")], [mk_svc_btn("JOCKER5M"), mk_svc_btn("SIGNALS")], back]
         elif section == 'reports':
             rows = [[{"text": f"📊 {svc_titles[cur_view]}", "callback_data": f"stats_view_{cur_view}"},
                      {"text": "🌐 الإحصائيات الشاملة", "callback_data": "stats_view_ALL"}],
@@ -2488,6 +2551,8 @@ class AboodControlBot:
                      {"text": "⚙ الحساب والمخاطر", "callback_data": "compact_control"}],
                     [{"text": "📊 التقارير والمحلل", "callback_data": "compact_reports"},
                      {"text": "🔧 إعدادات الخدمة", "callback_data": "compact_service"}]]
+        if section == 'service' and cur_view in self.JOKER_SOURCES:
+            rows.insert(1, [{'text':'📋 لصق بطاقة فائتة','callback_data':f'jokerpaste:{cur_view}'}])
         return {"inline_keyboard": rows}
 
     def _queue_future_signals(self, text, now=None, posted_at=None, *, schedule=True):
@@ -3633,8 +3698,9 @@ class AboodControlBot:
             {"text": "🔑 تحديث الديمو", "callback_data": "set_demo_auth"},
             {"text": "🔥 تحديث الحقيقي", "callback_data": "set_live_auth"}
         ])
+        rows.append([{"text": "🌐 تسجيل الدخول على موقع الوسيط", "url": "https://m.pocketoption.com/en/login/"}])
         rows.append([
-            {"text": "➕ إضافة حساب جديد", "callback_data": "add_account_start"},
+            {"text": "➕ إضافة حساب جديد · ربط الجلسة", "callback_data": "add_account_start"},
             {"text": "🗑️ حذف حساب", "callback_data": "menu_delete_account"}
         ])
         rows.append([
@@ -3685,6 +3751,9 @@ class AboodControlBot:
         self.future_base_amount = float(ba.get("FUTURE", self.future_base_amount))
         self.future_mtg_steps = int(ms.get("FUTURE", self.future_mtg_steps))
         self.future_mtg_multiplier = float(mm.get("FUTURE", self.future_mtg_multiplier))
+        self.jocker5m_base_amount = float(ba.get('JOCKER5M', 1))
+        self.jocker5m_mtg_steps = int(ms.get('JOCKER5M', 1))
+        self.jocker5m_mtg_multiplier = float(mm.get('JOCKER5M', 2))
         self.jocker_base_amount = float(ba.get("JOCKER15M", self.jocker_base_amount))
         self.jocker_mtg_steps = int(ms.get("JOCKER15M", self.jocker_mtg_steps))
         self.jocker_mtg_multiplier = float(mm.get("JOCKER15M", self.jocker_mtg_multiplier))
@@ -3697,7 +3766,7 @@ class AboodControlBot:
         self.exploit_base_amount = float(ba.get("EXPLOITS", self.exploit_base_amount))
         self.exploit_mtg_steps = int(ms.get("EXPLOITS", self.exploit_mtg_steps))
         self.exploit_mtg_multiplier = float(mm.get("EXPLOITS", self.exploit_mtg_multiplier))
-        for k in ("CHESS", "SIGNALS", "FUTURE", "JOCKER15M", "JOCKER1M_1M", "EXPLOITS"):
+        for k in ("CHESS", "SIGNALS", "FUTURE", "JOCKER5M", "JOCKER15M", "JOCKER1M_1M", "EXPLOITS"):
             self.svc_enabled[k] = bool(sv.get(k, False))
         self.limits_enabled = bool(cfg.get("limits_enabled", False))
         self.profit_limit = float(cfg.get("profit_limit", 50.0))
@@ -3734,7 +3803,7 @@ class AboodControlBot:
         svc_titles = {
             "CHESS": "♟ الشطرنج",
             "FUTURE": "🗓️ المستقبلية",
-            "JOCKER15M": "🃏 Jocker15M",
+            "JOCKER5M": "🃏 Jocker5M", "JOCKER15M": "🃏 Jocker15M",
             "EXPLOITS": "🕳️ الثغرات",
         }
         acc = self._get_target_cfg_account()
@@ -3792,12 +3861,12 @@ class AboodControlBot:
         'jocker_base_amount': (1, 1e8), 'jocker1m_base_amount': (1, 1e8),
         'global_steps': (0, 20), 'pair_steps': (0, 20), 'max_locked_pairs': (1, 10), 'max_concurrent_trades': (1, 10),
         'profit_limit': (0, 1e8), 'loss_limit': (0, 1e8), 'future_entry_delay': (-3, 30),
-        'jocker_entry_delay': (-3, 30), 'jocker1m_entry_delay': (-3, 30),
+        'jocker5m_base_amount': (1, 1e8), 'jocker5m_mtg_steps': (0,10), 'jocker5m_mtg_multiplier': (.5,10), 'jocker5m_entry_delay': (0,5), 'jocker_entry_delay': (-3, 30), 'jocker1m_entry_delay': (-3, 30),
         'sig_mtg_steps': (0, 20), 'future_mtg_steps': (0, 20), 'jocker_mtg_steps': (0, 20), 'jocker1m_mtg_steps': (0, 20),
         'sig_mtg_multiplier': (.1, 20), 'future_mtg_multiplier': (.1, 20), 'jocker_mtg_multiplier': (.1, 20), 'jocker1m_mtg_multiplier': (.1, 20),
     }
     PROFILE_FLAGS = ('limits_enabled', 'strict_chess_enabled', 'sixth_candle_enabled', 'martingale_enabled', 'fast_mode')
-    PROFILE_SERVICES = ('CHESS', 'SIGNALS', 'FUTURE', 'JOCKER15M', 'JOCKER1M_1M', 'EXPLOITS')
+    PROFILE_SERVICES = ('CHESS', 'SIGNALS', 'FUTURE', 'JOCKER5M', 'JOCKER15M', 'JOCKER1M_1M', 'EXPLOITS')
 
     def _validate_preferences(self, doc):
         if not isinstance(doc, dict) or doc.get('version') != 1:
@@ -3811,13 +3880,13 @@ class AboodControlBot:
             if type(value) is not bool:
                 raise ValueError('bad flag')
             return value
-        checked = {k: num(settings[k], *bounds, integer=('_steps' in k or k in ('max_locked_pairs', 'max_concurrent_trades')))
+        checked = {k: num(settings.get(k, getattr(self,k)) if k.startswith('jocker5m_') else settings[k], *bounds, integer=('_steps' in k or k in ('max_locked_pairs', 'max_concurrent_trades')))
                    for k, bounds in self.PROFILE_NUMBERS.items()}
         if checked['max_concurrent_trades'] > checked['max_locked_pairs']:
             raise ValueError('concurrency')
         checked.update({k: flag(settings[k]) for k in self.PROFILE_FLAGS})
         for field in ('svc_enabled','svc_payout_filter_enabled','svc_min_payout'):
-            checked[field] = {key: num(settings[field][key], 0, 100, integer=True) if field == 'svc_min_payout' else flag(settings[field][key]) for key in self.PROFILE_SERVICES}
+            checked[field] = {key: num(settings[field].get(key, 80) if key == 'JOCKER5M' else settings[field][key], 0, 100, integer=True) if field == 'svc_min_payout' else flag(settings[field].get(key, False) if key == 'JOCKER5M' else settings[field][key]) for key in self.PROFILE_SERVICES}
         clean_manual = {'amount': num(manual['amount'], 1, 1e8), 'payout': num(manual['payout'], 0, 100, True),
                         'slots': num(manual['slots'], 1, 100, True), 'delay': num(manual['delay'], 0, 30),
                         'filter': flag(manual['filter']), 'cooldown_enabled': flag(manual['cooldown_enabled'])}
@@ -3858,7 +3927,7 @@ class AboodControlBot:
             else:
                 setattr(self, k, value)
         cfg = self.get_active_account()['cfg']
-        for service, prefix in (('CHESS',''),('SIGNALS','sig_'),('FUTURE','future_'),('JOCKER15M','jocker_'),('JOCKER1M_1M','jocker1m_')):
+        for service, prefix in (('CHESS',''),('SIGNALS','sig_'),('FUTURE','future_'),('JOCKER5M','jocker5m_'),('JOCKER15M','jocker_'),('JOCKER1M_1M','jocker1m_')):
             cfg['base_amounts'][service] = opts[prefix + 'base_amount']
             cfg['mtg_steps'][service] = opts[prefix + 'mtg_steps'] if prefix else opts['global_steps']
             if prefix:
@@ -4467,6 +4536,25 @@ class AboodControlBot:
                         await self._manual_callback(data, msg_id, cq['id'])
                         continue
                     self.manual_panel = None
+                    if data.startswith('jokerpaste:') and data[11:] in self.JOKER_SOURCES:
+                        self.awaiting_input = 'JOKER_PASTE:' + data[11:]
+                        await self.send_admin('الصق بطاقة الإشارة كاملة قبل موعد الدخول. أرسل /cancel للإلغاء.')
+                        continue
+                    if data.startswith('five_') and data[5:] in ('money','delay','goal','toggle','queue'):
+                        action = data[5:]
+                        if action == 'toggle':
+                            self.jocker5m_win_limit_enabled = not self.jocker5m_win_limit_enabled
+                            if self.jocker5m_win_limit_enabled and not self.jocker5m_win_remaining:
+                                self.jocker5m_win_remaining = self.jocker5m_win_target_total
+                            self._save_bot_state()
+                            await self.send_admin('هدف الربح: ' + ('مفعّل' if self.jocker5m_win_limit_enabled else 'متوقف'), self.build_main_keyboard('service'))
+                        elif action == 'queue':
+                            lines = [f"{x['entry_time_utc3_str']} · EURUSD · {x['direction'].upper()} · 5M" for x in self.jocker5m_pending_queue[:30]]
+                            await self.send_admin('📋 جدولة 5M [UTC+3]\n' + ('\n'.join(lines) or 'لا توجد صفقات مجدولة.'))
+                        else:
+                            self.awaiting_input = 'FIVE:' + action
+                            await self.send_admin({'money':'أرسل المبلغ، عدد التدبيلات، والمضاعف. مثال: 1 0 2', 'delay':'أرسل التأخير بالثواني، من 0 إلى 5.', 'goal':'أرسل هدف الربح وعدد الوحدات المضافة للهدف عند الخسارة. مثال: 4 3'}[action])
+                        continue
                     if data.startswith('chanflip:') and data[9:] in self.JOKER_SOURCES:
                         service = data[9:]
                         enabled = not self.svc_enabled.get(service, False)
@@ -4476,7 +4564,7 @@ class AboodControlBot:
                         self._save_accounts_storage()
                         self._save_bot_state()
                         if not enabled:
-                            (self.jocker1m_pending_queue if service == 'JOCKER1M_1M' else self.jocker_pending_queue).clear()
+                            (self._joker_queue(service)).clear()
                         panel, keys = self._channels_panel()
                         asyncio.create_task(self.tg_api('answerCallbackQuery', {'callback_query_id':cq['id']}, retries=1))
                         await self.tg_api('editMessageText', {'chat_id':ADMIN_CHAT_ID,'message_id':msg_id,'text':panel,'parse_mode':'HTML','reply_markup':keys})
@@ -4770,7 +4858,7 @@ class AboodControlBot:
                                     await self.send_admin("تم تفعيل الخدمة. اضغط بدء التداول عندما يكون الحساب الصحيح متصلًا.")
                             else:
                                 queues = {"CHESS": self.locked_candidates, "SIGNALS": self.sig_pending_queue,
-                                          "FUTURE": self.future_pending_queue, "JOCKER15M": self.jocker_pending_queue,
+                                          "FUTURE": self.future_pending_queue, "JOCKER15M": self.jocker_pending_queue, "JOCKER5M": self.jocker5m_pending_queue,
                                           "JOCKER1M_1M": self.jocker1m_pending_queue, "EXPLOITS": self.exploit_pending_queue}
                                 if sv in queues:
                                     queues[sv].clear()
@@ -5535,6 +5623,15 @@ class AboodControlBot:
 
                     # 2) إذا وصلت رسالة من القناة المصدر أو مُوجّهة منها في الخاص
                     if chat_id != str(ADMIN_CHAT_ID) or str(msg.get("from", {}).get("id")) != str(ADMIN_CHAT_ID):
+                        continue
+                    if (self.awaiting_input or '').startswith(('JOKER_PASTE:', 'FIVE:')):
+                        if text in ('/cancel','/start'):
+                            self.awaiting_input = None
+                            await self.send_admin('أُلغي الإدخال.', self.build_main_keyboard())
+                        elif self.awaiting_input.startswith('JOKER_PASTE:'):
+                            await self._paste_joker(self.awaiting_input.split(':',1)[1], text)
+                        else:
+                            await self._set_five(text)
                         continue
                     if self.awaiting_input == 'PROFILE_UPLOAD':
                         if text in ('/cancel','/start'):
@@ -6825,7 +6922,13 @@ class AboodControlBot:
             if signal_uid is not None:
                 self.enqueue_signal_reply(signal_uid, "⚠️ لم يُرسل الأمر: الاتصال أو المصادقة أو التداول غير جاهز.")
             return False
-        manual = trade_source == 'EXPLOITS'
+        if trade_source == 'JOCKER5M':
+            if asset != 'EURUSD' or duration_sec != 300 or (self.open_assets and asset not in self.open_assets):
+                return False
+            if self.svc_payout_filter_enabled.get('JOCKER5M') and self.payouts.get(asset, -1) < self.svc_min_payout['JOCKER5M']:
+                self.enqueue_signal_reply(signal_uid, '⚠️ لم يُرسل أمر 5M: العائد غير معروف أو دون الحد.')
+                return False
+        manual = trade_source == 'EXPLOITS' 
         if manual and (g_idx != 0 or p_idx != 0 or is_draw_retry or is_cont_entry or trade_minute != 0
                        or duration_sec not in {m * 60 for m in self.MANUAL_MINUTES} or cycle_base != self._manual_amount()
                        or self._manual_error(asset, self._manual_context())):
@@ -6871,7 +6974,7 @@ class AboodControlBot:
         is_demo_flag = 1 if self.is_demo_mode else 0
 
         short_joker = trade_source == "JOCKER1M_1M"
-        if not (manual or short_joker or trade_source == "JOCKER15M"):
+        if not (manual or short_joker or trade_source in ("JOCKER5M", "JOCKER15M")):
             try:
                 await asyncio.wait_for(self.ensure_subscribed(asset), 2)
             except asyncio.TimeoutError:
@@ -6956,7 +7059,7 @@ class AboodControlBot:
             if not manual:
                 self.enqueue_signal_reply(signal_uid, "⚠️ تعذّر التحقق من إرسال الأمر. راجع سجل المنصة؛ لن يُعاد الإرسال تلقائيًا.")
             return False
-        if manual or short_joker or trade_source == "JOCKER15M":
+        if manual or short_joker or trade_source in ("JOCKER5M", "JOCKER15M"):
             asyncio.create_task(self.ensure_subscribed(asset))
         log("ORDER_SENT", f"{trade_source} | {asset} | الطلب {req_id} بانتظار تأكيد المنصة")
         return True
@@ -7068,6 +7171,10 @@ class AboodControlBot:
             en, rem_attr, tgt_attr, pen_attr, q_ref, label_ar = (
                 self.future_win_limit_enabled, "future_win_remaining", "future_win_target_total", "future_loss_penalty", self.future_pending_queue, "المستقبلية"
             )
+        elif svc_code == "JOCKER5M":
+            en, rem_attr, tgt_attr, pen_attr, q_ref, label_ar = (
+                self.jocker5m_win_limit_enabled, 'jocker5m_win_remaining', 'jocker5m_win_target_total',
+                'jocker5m_loss_penalty', self.jocker5m_pending_queue, 'Jocker5M')
         elif svc_code == "JOCKER15M":
             en, rem_attr, tgt_attr, pen_attr, q_ref, label_ar = (
                 self.jocker_win_limit_enabled, "jocker_win_remaining", "jocker_win_target_total", "jocker_loss_penalty", self.jocker_pending_queue, "Jocker15M"
@@ -7126,6 +7233,7 @@ class AboodControlBot:
                 self.full_reset_to_scanning("إيقاف احترازي بسبب خطأ في محرك الدخول")
                 self.jocker1m_pending_queue.clear()
                 self.jocker_pending_queue.clear()
+                self.jocker5m_pending_queue.clear()
                 log("ENTRY_FATAL", f"{type(exc).__name__}؛ أُوقف التداول للمراجعة")
                 try:
                     await self.send_admin("🛑 توقفت حلقة الدخول بسبب خطأ داخلي. راجع سجل المنصة قبل إعادة بدء التداول.")
@@ -7139,7 +7247,7 @@ class AboodControlBot:
                 self._future_next_prune = time.monotonic() + 1
                 now_ep = time.time()
                 self.future_pending_queue[:] = [q for q in self.future_pending_queue if q['entry_epoch_utc'] > now_ep]
-            if not self.is_running or (not self.locked_candidates and not self.active_trades and not self.sig_pending_queue and not self.pulse_pending_signal and not self.future_pending_queue and not self.jocker1m_pending_queue and not self.jocker_pending_queue and not self.exploit_pending_queue):
+            if not self.is_running or (not self.locked_candidates and not self.active_trades and not self.sig_pending_queue and not self.pulse_pending_signal and not self.future_pending_queue and not self.jocker1m_pending_queue and not self.jocker_pending_queue and not self.jocker5m_pending_queue and not self.exploit_pending_queue):
                 await asyncio.sleep(0.02)
                 continue
 
@@ -7167,6 +7275,8 @@ class AboodControlBot:
                                          j["entry_epoch_utc"] + self.JOKER1M_LATE_WINDOW + .01) for j in self.jocker1m_pending_queue) - now_utc)
             if self.jocker_pending_queue and self.svc_enabled.get("JOCKER15M"):
                 deadlines.append(min(j["entry_epoch_utc"] for j in self.jocker_pending_queue) + self.jocker_entry_delay - now_utc)
+            if self.svc_enabled.get('JOCKER5M') and self.jocker5m_pending_queue:
+                deadlines.append(min(min(max(j['entry_epoch_utc'] + self.jocker5m_entry_delay, j.get('_next_attempt', 0)), j['entry_epoch_utc'] + 10.01) for j in self.jocker5m_pending_queue) - now_utc)
             if not deadlines:
                 await asyncio.sleep(0.02)
                 continue
@@ -7177,6 +7287,27 @@ class AboodControlBot:
             elif min_remaining > self.entry_lead_seconds:
                 await asyncio.sleep(0.0005)
                 continue
+
+            if self.svc_enabled.get('JOCKER5M'):
+                for item in self.jocker5m_pending_queue[:]:
+                    if not self.is_running:
+                        break
+                    now = time.time()
+                    epoch = item['entry_epoch_utc']
+                    if now - epoch > 10:
+                        self.jocker5m_pending_queue.remove(item)
+                        self.enqueue_signal_reply(item['signal_uid'], '⚠️ انقضت نافذة دخول 5M.')
+                        continue
+                    if now < max(epoch + self.jocker5m_entry_delay, item.get('_next_attempt', 0)):
+                        continue
+                    if not self.ws or not self.authenticated or self._connection_auth_frame != self.auth_frame:
+                        item['_next_attempt'] = now + .1
+                        continue
+                    self.jocker5m_pending_queue.remove(item)
+                    if item['po_symbol'] != 'EURUSD' or (self.open_assets and 'EURUSD' not in self.open_assets):
+                        self.enqueue_signal_reply(item['signal_uid'], '⚠️ EURUSD في السوق العادي غير متاح؛ لا تحويل إلى OTC.')
+                        continue
+                    await self.open_trade('EURUSD', item['direction'], 0, 0, 0, item['signal_uid'], trade_source='JOCKER5M', duration_sec=300)
 
             if self.jocker1m_pending_queue and self.svc_enabled.get('JOCKER1M_1M'):
                 for item in self.jocker1m_pending_queue[:]:
@@ -7254,7 +7385,7 @@ class AboodControlBot:
                     # أ) حالة الربح (WIN)
                     if result == "WIN":
                         self.record_trade_outcome(sig_sym, is_win=True, attempt_num=attempt_num, trade_source=t_source)
-                        if t_source in ("FUTURE", "JOCKER15M", "JOCKER1M_1M"):
+                        if t_source in ("FUTURE", "JOCKER5M", "JOCKER15M", "JOCKER1M_1M"):
                             self._handle_service_win_goal_step(t_source, is_win=True)
                         win_msg = (
                             f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
@@ -7323,7 +7454,7 @@ class AboodControlBot:
                         break
 
                     # معالجة خسارة وتدبيل صفقات قناة الإشارات (SIGNALS) أو القنص السريع (PULSE) أو الإشارات المستقبلية (FUTURE)
-                    if t_source in ("SIGNALS", "PULSE", "FUTURE", "JOCKER15M", "JOCKER1M_1M", "EXPLOITS"):
+                    if t_source in ("SIGNALS", "PULSE", "FUTURE", "JOCKER5M", "JOCKER15M", "JOCKER1M_1M", "EXPLOITS"):
                         next_g_idx = g_idx + 1
                         if next_g_idx < len(ladder) and self.is_running and self.svc_enabled.get(t_source, True):
                             mtg_start_min = (int(server_now // 60) * 60) if t_dur > 60 else next_minute
@@ -7340,7 +7471,7 @@ class AboodControlBot:
                             )
                         else:
                             self.record_trade_outcome(sig_sym, is_win=False, attempt_num=attempt_num, trade_source=t_source)
-                            if t_source in ("FUTURE", "JOCKER15M", "JOCKER1M_1M"):
+                            if t_source in ("FUTURE", "JOCKER5M", "JOCKER15M", "JOCKER1M_1M"):
                                 self._handle_service_win_goal_step(t_source, is_win=False)
                             loss_msg = (
                                 f"╭━━━[ 🛡 عبود تريدينج ]━╮\n"
@@ -7978,7 +8109,7 @@ class AboodControlBot:
                 pass
             source, amount = trade["source"], trade["amount"]
             totals = {"SIGNALS": "sig_total_turnover", "PULSE": "pulse_total_turnover", "FUTURE": "future_total_turnover",
-                      "JOCKER15M": "jocker_total_turnover", "JOCKER1M_1M": "jocker1m_total_turnover", "EXPLOITS": "exploit_total_turnover"}
+                      "JOCKER5M": "jocker5m_total_turnover", "JOCKER15M": "jocker_total_turnover", "JOCKER1M_1M": "jocker1m_total_turnover", "EXPLOITS": "exploit_total_turnover"}
             attr = totals.get(source, "total_turnover")
             setattr(self, attr, getattr(self, attr, 0.0) + amount)
             if source != 'EXPLOITS':
@@ -8231,43 +8362,123 @@ class AboodControlBot:
             key = (source, cid, message_id)
             if key in self._joker_accepted:
                 continue
-            short = source == 'JOCKER1M_1M'
-            parser = parse_jocker1m_signal if short else parse_jocker15m_signal
-            try:
-                clock = timezone(timedelta(hours=float(os.getenv('JOCKER1M_SOURCE_UTC_OFFSET' if short else 'JOCKER15M_SOURCE_UTC_OFFSET','3'))))
-            except (ValueError, OverflowError):
-                clock = TZ_UTC3
-                log('JOKER_CLOCK_CONFIG', f'{source}: استخدام UTC+3')
-            reference = datetime.fromtimestamp(posted, clock)
-            item = parser(text, reference)
+            item = self._parse_joker_card(source, text, datetime.fromtimestamp(posted, self._joker_clock(source)))
             if not item:
                 log('JOKER_PARSE_SKIP', f'{source} | #{message_id}')
                 continue
             self._joker_accepted[key] = None
             if len(self._joker_accepted) > 4096:
                 self._joker_accepted.popitem(last=False)
-            item['entry_time_utc3_str'] = datetime.fromtimestamp(item['entry_epoch_utc'], TZ_UTC3).strftime('%H:%M:%S')
-            note = self._joker_relay_block(source, item)
-            card = (f"🃏 <b>Joker {item['duration_label']}</b>\n"
-                    f"🏛 <code>{html.escape(item['raw_pair'])}</code>\n"
-                    f"⏰ <code>{item['entry_time_utc3_str']}</code> [UTC+3]\n"
-                    f"🎯 {item['direction'].upper()} | Expiry {item['duration_label']}\n"
-                    + (f'ℹ️ للنشر فقط: {note}' if note else '🕒 مجدولة لوقت الإشارة.'))
-            uid = self.enqueue_new_signal(card, source=source)
-            if not note:
-                item['signal_uid'] = uid
-                queue = self.jocker1m_pending_queue if short else self.jocker_pending_queue
-                queue.append(item)
-                queue.sort(key=lambda x: x['entry_epoch_utc'])
-                self.refresh_mode_state()
-            self._joker_status[source] = f"#{message_id} · {item['entry_time_utc3_str']} · " + (note or 'جُدولت')
+            status = self._route_joker_item(source, item)
+            self._joker_status[source] = f'#{message_id} · {status}'
             log('JOKER_INTAKE', f'{source} | {self._joker_status[source]}')
+
+    def _route_joker_item(self, source, item):
+        note = self._joker_relay_block(source, item)
+        key = (source, item['po_symbol'], int(item['entry_epoch_utc']))
+        previous = self._joker_slots.get(key)
+        if previous:
+            direction, uid, scheduled = previous
+            if direction != item['direction']:
+                return 'إشارة متعارضة لنفس الموعد؛ لم يُضف أمر آخر.'
+            if scheduled:
+                ready = any(q.get('signal_uid') == uid for q in self._joker_queue(source))
+                return '✅ مجدولة بالفعل وجاهزة عند موعدها.' if ready else 'سبق اعتماد هذه الإشارة؛ لم تُضف مرة أخرى.'
+            if note:
+                return 'سبق نشر الإشارة دون جدولة: ' + note
+        else:
+            shown = datetime.fromtimestamp(item['entry_epoch_utc'], TZ_UTC3).strftime('%H:%M:%S')
+            card = (f"🃏 <b>Joker {item['duration_label']}</b>\n🏛 <code>{html.escape(item['po_symbol'])}</code>\n"
+                    f"⏰ <code>{shown}</code> [UTC+3]\n🎯 {item['direction'].upper()}\n"
+                    + ('للنشر فقط: ' + note if note else '🕒 مجدولة لوقت الإشارة.'))
+            uid = self.enqueue_new_signal(card, source=source)
+        self._joker_slots[key] = (item['direction'], uid, not note)
+        if len(self._joker_slots) > 8192:
+            self._joker_slots.popitem(last=False)
+        if note:
+            return 'للنشر فقط: ' + note
+        item['entry_time_utc3_str'] = datetime.fromtimestamp(item['entry_epoch_utc'], TZ_UTC3).strftime('%H:%M:%S')
+        item['signal_uid'] = uid
+        queue = self._joker_queue(source)
+        queue.append(item)
+        queue.sort(key=lambda x:x['entry_epoch_utc'])
+        self.refresh_mode_state()
+        if previous:
+            self.enqueue_signal_reply(uid, '✅ جُدولت الآن لوقت الإشارة.')
+        return '✅ مجدولة وجاهزة للدخول ' + item['entry_time_utc3_str'] + ' [UTC+3]'
+
+    def _joker_queue(self, source):
+        return {'JOCKER1M_1M': self.jocker1m_pending_queue, 'JOCKER15M': self.jocker_pending_queue,
+                'JOCKER5M': self.jocker5m_pending_queue}[source]
+
+    def _joker_clock(self, source):
+        name = {'JOCKER1M_1M':'JOCKER1M', 'JOCKER15M':'JOCKER15M', 'JOCKER5M':'JOCKER5M'}[source]
+        try:
+            return timezone(timedelta(hours=float(os.getenv(name + '_SOURCE_UTC_OFFSET', '3'))))
+        except (ValueError, OverflowError):
+            return TZ_UTC3
+
+    async def _set_five(self, text):
+        mode = self.awaiting_input.split(':',1)[1]
+        try:
+            values = tuple(map(float, text.split()))
+            if not all(map(math.isfinite, values)):
+                raise ValueError
+            if mode == 'money':
+                amount, steps, mult = values
+                if not (1 <= amount <= 1e8 and steps.is_integer() and 0 <= steps <= 10 and .5 <= mult <= 10):
+                    raise ValueError
+                self.jocker5m_base_amount, self.jocker5m_mtg_steps, self.jocker5m_mtg_multiplier = amount, int(steps), mult
+                cfg = self.get_active_account()['cfg']
+                for k, value in zip(('base_amounts','mtg_steps','mtg_mult'), (amount,int(steps),mult)):
+                    cfg[k]['JOCKER5M'] = value
+                self._save_accounts_storage()
+            elif mode == 'delay':
+                delay, = values
+                if not 0 <= delay <= 5:
+                    raise ValueError
+                self.jocker5m_entry_delay = delay
+            elif mode == 'goal':
+                goal, penalty = values
+                if not (goal.is_integer() and penalty.is_integer() and 1 <= goal <= 100 and 0 <= penalty <= 20):
+                    raise ValueError
+                self.jocker5m_win_target_total = self.jocker5m_win_remaining = int(goal)
+                self.jocker5m_loss_penalty = int(penalty)
+        except ValueError:
+            await self.send_admin('قيم غير صالحة. أعد الإدخال أو أرسل /cancel.')
+            return
+        self.awaiting_input = None
+        self._save_bot_state()
+        await self.send_admin('تم حفظ إعدادات 5M.', self.build_main_keyboard('service'))
+
+    async def _paste_joker(self, source, text):
+        now = datetime.now(self._joker_clock(source))
+        item = self._parse_joker_card(source, text, now)
+        if not item or item['entry_epoch_utc'] <= time.time():
+            await self.send_admin('البطاقة غير مطابقة للفريم أو أن وقت الدخول قد حلّ بالفعل. أرسل بطاقة جديدة قبل موعدها.')
+            return
+        reason = self._joker_relay_block(source, item)
+        if reason:
+            await self.send_admin('لم تُجدول: ' + reason)
+            return
+        status = self._route_joker_item(source, item)
+        self.awaiting_input = None
+        await self.send_admin(html.escape(status), self.build_main_keyboard('service'))
+
+    @staticmethod
+    def _parse_joker_card(source, text, reference):
+        text = unicodedata.normalize('NFKC', text).translate(dict.fromkeys(map(ord, '\u200b\u200e\u200f\ufeff')))
+        if source == 'JOCKER5M':
+            return parse_jocker5m_signal(text, reference)
+        return (parse_jocker1m_signal if source == 'JOCKER1M_1M' else parse_jocker15m_signal)(text, reference)
 
     def _joker_relay_block(self, source, item):
         delta = item['entry_epoch_utc'] - time.time()
         window = self.JOKER1M_LATE_WINDOW if source == 'JOCKER1M_1M' else 10
         if not -window <= delta <= 6 * 3600:
             return 'وقت الإشارة خارج نافذة الدخول.'
+        if source == 'JOCKER5M' and (item['po_symbol'] != 'EURUSD' or item['duration_sec'] != 300):
+            return '5M مخصص لـ EURUSD العادي ومدة 300 ثانية.'
         if source == 'JOCKER15M' and item['is_otc']:
             return 'تنفيذ 15M مخصص للسوق العادي.'
         if not self.svc_enabled.get(source, False):
@@ -8304,6 +8515,7 @@ class AboodControlBot:
         while True:
             client = None
             future_history_task = None
+            joker_reconcile_task = None
             try:
                 api_id_int = int(TG_API_ID)
                 client = TelegramClient(StringSession(TG_SESSION_STRING), api_id_int, TG_API_HASH)
@@ -8362,12 +8574,16 @@ class AboodControlBot:
 
                 self._future_history_refresh.set()
                 future_history_task = asyncio.create_task(self._future_history_worker(client))
+                joker_reconcile_task = asyncio.create_task(self._joker_reconcile(client))
                 await self._telethon_watch(client)
             except Exception as e:
                 self.telethon_connected = False
                 log('TELETHON_ERR', f'اتصال المستمع انقطع أو صمت ({type(e).__name__})؛ إعادة الاتصال')
             finally:
                 self.telethon_connected = False
+                if joker_reconcile_task:
+                    joker_reconcile_task.cancel()
+                    await asyncio.gather(joker_reconcile_task, return_exceptions=True)
                 if future_history_task:
                     future_history_task.cancel()
                     await asyncio.gather(future_history_task, return_exceptions=True)
@@ -8377,6 +8593,31 @@ class AboodControlBot:
                     except Exception:
                         pass
             await asyncio.sleep(3)
+
+    async def _joker_reconcile(self, client):
+        # Reconcile recent posts alongside live events, never replay posts from before this process.
+        async def recent(source, target):
+            if not target:
+                return
+            ref = int('-100' + self._normalize_chat_id_key(target)) if target.lstrip('-').isdigit() else target.lstrip('@')
+            entity = await client.get_input_entity(ref)
+            cid = getattr(entity, 'channel_id', None)
+            if cid is None or self._is_output_channel(cid):
+                return
+            messages = await client.get_messages(entity, limit=12)
+            if target != getattr(self, self.JOKER_SOURCES[source]):
+                return
+            floor = max(math.floor(self._joker_listener_since), time.time() - 120)
+            for msg in reversed(messages):
+                if msg.date and msg.date.timestamp() >= floor and msg.raw_text:
+                    self._ingest_joker_post(msg.raw_text, cid, target if not target.lstrip('-').isdigit() else None, msg.id, msg.date)
+        while True:
+            for source, attr in self.JOKER_SOURCES.items():
+                try:
+                    await asyncio.wait_for(recent(source, getattr(self, attr)), 5)
+                except Exception as exc:
+                    log('JOKER_RECONCILE', f'{source}: {type(exc).__name__}')
+            await asyncio.sleep(15)
 
     async def _telethon_watch(self, client):
         task = asyncio.create_task(client.run_until_disconnected())
