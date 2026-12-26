@@ -1,8 +1,4 @@
 import asyncio
-import hashlib
-import hmac
-import getpass
-from pathlib import Path
 import html
 import inspect
 import json
@@ -713,23 +709,8 @@ def calc_atr(candles_list: list[dict], period: int = 14) -> float | None:
     return sum(trs) / period
 
 
-
-SERVICES = ('JOCKER1M_1M','JOCKER5M','JOCKER15M','FUTURE','EXPLOITS')
-
 class AboodControlBot:
-    def __init__(self, owner_id=None, folder=None):
-        self.chat_id = str(owner_id or ADMIN_CHAT_ID)
-        self.is_owner = self.chat_id == str(ADMIN_CHAT_ID)
-        self.access_allowed = True
-        self.workers = set()
-        self.member_peers = {}
-        self.member_dispatch = None
-        self.default_demo = DEFAULT_AUTH_FRAME if self.is_owner else ''
-        self.default_live = DEFAULT_LIVE_AUTH_FRAME if self.is_owner else ''
-        self.accounts_file = str(folder / 'accounts.json') if folder else ACCOUNTS_FILE
-        self.state_file = str(folder / 'bot_state.json') if folder else STATE_FILE
-        self.channels_file = str(folder / 'channels.json') if folder else CHANNEL_SETTINGS_FILE
-        self.preferences_file = str(folder / 'trader_preferences.json') if folder else PREFERENCES_FILE
+    def __init__(self):
         # وضع التشغيل الرئيسي:
         # "CHESS"   -> استراتيجية الشطرنج
         # "SIGNALS" -> متابعة قناة الإشارات الخارجية
@@ -964,7 +945,7 @@ class AboodControlBot:
         self.sub_ws_start_bal = {}
         self.sub_ws_active_trades = {}
         self.is_demo_mode = True
-        self.auth_frame = self.default_demo
+        self.auth_frame = DEFAULT_AUTH_FRAME
         self.temp_new_acc_name = ""
         self.temp_new_acc_demo_frame = ""
         self._load_accounts_storage()
@@ -1014,7 +995,7 @@ class AboodControlBot:
 
         # نظام ربط الردود على رسائل القناة لكل صفقة (Reply Threading)
         self.channel_queues = {source: asyncio.Queue() for source in OUTPUT_CHANNEL_VARS}
-        self.output_channels = {k:v for k,v in self._load_output_channels().items() if k in SERVICES} if self.is_owner else {k:self.chat_id for k in SERVICES}
+        self.output_channels = self._load_output_channels()
         self._channel_input = None
         self._profile_upload_target = None
         self._joker_status = {}
@@ -1037,9 +1018,7 @@ class AboodControlBot:
         self.future_channel_id = os.getenv("FUTURE_CHANNEL_ID", "").strip() or self.future_channel_id
         self.jocker_chat_id = os.getenv("JOCKER15M_CHAT_ID", "").strip() or self.jocker_chat_id
         self.jocker1m_chat_id = os.getenv("JOCKER1M_CHAT_ID", "").strip() or self.jocker1m_chat_id
-        if self.is_owner:
-            self._load_channel_overrides()
-            self.output_channels = {k:v for k,v in self.output_channels.items() if k in SERVICES}
+        self._load_channel_overrides()
         self._future_history_refresh = asyncio.Event()
         self._future_next_prune = 0.0
         self._joker_accepted = OrderedDict()
@@ -1048,7 +1027,6 @@ class AboodControlBot:
         self._seen_order_ids = OrderedDict()
         self._next_order_request_id = 0
         self._connection_auth_frame = None
-        self._restrict_services()
         self._last_bot_poll = None
         self._boot_monotonic = time.monotonic()
 
@@ -1056,10 +1034,10 @@ class AboodControlBot:
     # حفظ واستعادة الإحصائيات والحدود بشكل خفيف
     # ==========================================
     def _load_bot_state(self):
-        if not os.path.exists(self.state_file):
+        if not os.path.exists(STATE_FILE):
             return
         try:
-            with open(self.state_file, "r", encoding="utf-8") as f:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
                 st = json.load(f)
             if isinstance(st, dict):
                 today_str = datetime.now(tz=TZ_UTC3).strftime("%Y-%m-%d")
@@ -1187,7 +1165,7 @@ class AboodControlBot:
 
     def _save_bot_state(self):
         try:
-            with open(self.state_file, "w", encoding="utf-8") as f:
+            with open(STATE_FILE, "w", encoding="utf-8") as f:
                 json.dump({
                     "bot_engine_mode": self.bot_engine_mode,
                     "joker5": {k:getattr(self,k) for k in self.JOKER5_STATE},
@@ -1604,7 +1582,7 @@ class AboodControlBot:
 
     def _apply_env_default_frames(self):
         # Never write sessions for different UIDs into the same account record.
-        for frame, demo in ((self.default_demo, True), (self.default_live, False)):
+        for frame, demo in ((DEFAULT_AUTH_FRAME, True), (DEFAULT_LIVE_AUTH_FRAME, False)):
             p = parse_auth_frame(frame)
             if not p or not p.get("session") or not p.get("uid"):
                 continue
@@ -1625,9 +1603,9 @@ class AboodControlBot:
 
     def _load_accounts_storage(self):
         loaded = False
-        if os.path.exists(self.accounts_file):
+        if os.path.exists(ACCOUNTS_FILE):
             try:
-                with open(self.accounts_file, "r", encoding="utf-8") as f:
+                with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 if isinstance(data, dict) and data.get("accounts"):
                     self.accounts = [self._normalize_account_record(a) for a in data["accounts"]]
@@ -1642,26 +1620,21 @@ class AboodControlBot:
             self.accounts = [self._normalize_account_record({"uid": "000000", "name": "الحساب الافتراضي"})]
             self.active_account_idx = 0
 
-        if not loaded or not self.accounts or all(a['uid'] == '000000' for a in self.accounts):
-            self._apply_env_default_frames()
-        self.active_account_idx = max(0, min(self.active_account_idx, len(self.accounts)-1))
-        self.accounts = [self.accounts[self.active_account_idx]]
-        self.active_account_idx = 0
+        self._apply_env_default_frames()
+        self._save_accounts_storage()
         self._sync_active_auth_frame()
 
-    def _save_accounts_storage(self, *, strict=False):
+    def _save_accounts_storage(self):
         tmp = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
-                                             dir=os.path.dirname(os.path.abspath(self.accounts_file))) as f:
+                                             dir=os.path.dirname(os.path.abspath(ACCOUNTS_FILE))) as f:
                 tmp = f.name
                 json.dump({"active_idx": self.active_account_idx, "is_demo_mode": self.is_demo_mode,
                            "accounts": self.accounts}, f, ensure_ascii=False, indent=2, allow_nan=False)
-            os.replace(tmp, self.accounts_file)
+            os.replace(tmp, ACCOUNTS_FILE)
         except Exception as e:
             log("ACC_WARN", f"تعذر حفظ الحسابات: {type(e).__name__}")
-            if strict:
-                raise
         finally:
             if tmp and os.path.exists(tmp):
                 os.unlink(tmp)
@@ -1700,11 +1673,8 @@ class AboodControlBot:
             return {"name": "غير محدد", "uid": "000000", "auth_frame": self.auth_frame, "has_dedicated_live": False}
         return self.accounts[self.active_account_idx]
 
-    def register_captured_account(self, name: str, uid: str, demo_session: str, live_session: str, *, strict=False) -> dict:
+    def register_captured_account(self, name: str, uid: str, demo_session: str, live_session: str) -> dict:
         clean_uid = str(uid).strip() or "Unknown"
-        if any(a['uid'] not in ('000000', clean_uid) for a in self.accounts):
-            raise ValueError('one account per member')
-        self.accounts = [a for a in self.accounts if a['uid'] != '000000']
         clean_name = (name or "").strip()[:30] or f"حساب {clean_uid}"
 
         s_demo = (demo_session or live_session or "").strip()
@@ -1744,7 +1714,7 @@ class AboodControlBot:
         self.config_account_idx = self.active_account_idx
         self._prepare_account_switch(True)
         self._sync_global_from_selected_account()
-        self._save_accounts_storage(strict=strict)
+        self._save_accounts_storage()
         return record
 
     def update_active_account_single_mode(self, raw_frame: str, target_is_demo: bool) -> tuple[bool, str]:
@@ -2213,7 +2183,7 @@ class AboodControlBot:
     def _load_channel_overrides(self):
         self._channel_overrides = {'out': {}, 'in': {}}
         try:
-            with open(self.channels_file, encoding='utf-8') as f:
+            with open(CHANNEL_SETTINGS_FILE, encoding='utf-8') as f:
                 data = json.loads(f.read(16384))
             for mode, valid in (('out', OUTPUT_CHANNEL_VARS), ('in', self.JOKER_SOURCES)):
                 for key, raw in data.get(mode, {}).items():
@@ -2234,13 +2204,13 @@ class AboodControlBot:
         data[mode][source] = value
         temp = None
         try:
-            directory = os.path.dirname(os.path.abspath(self.channels_file))
+            directory = os.path.dirname(os.path.abspath(CHANNEL_SETTINGS_FILE))
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory, delete=False) as f:
                 temp = f.name
                 json.dump(data, f, ensure_ascii=False)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(temp, self.channels_file)
+            os.replace(temp, CHANNEL_SETTINGS_FILE)
         finally:
             if temp and os.path.exists(temp):
                 os.unlink(temp)
@@ -2257,8 +2227,6 @@ class AboodControlBot:
         lines = ['📡 <b>قنوات النشر والمصادر</b>', 'اختر الخدمة ثم أرسل المعرّف أو @اسم_القناة أو وجّه منشورًا منها.']
         rows = []
         for key, label in self.CHANNEL_LABELS.items():
-            if key not in SERVICES:
-                continue
             configured = self.output_channels.get(key, 'غير مضبوطة')
             lines.append(f'{label}: <code>{html.escape(configured)}</code>')
             row = [{'text': f'📤 {label}', 'callback_data': f'chan:out:{key}'}]
@@ -2270,9 +2238,6 @@ class AboodControlBot:
                 row.append({'text':'⏸ إيقاف' if self.svc_enabled.get(key) else '▶ تفعيل', 'callback_data':f'chanflip:{key}'})
             rows.append(row)
         lines += ['', f'تداول: {"مفعّل" if self.is_running else "متوقف"} · الوسيط: {"متصل" if self.authenticated else "غير مصادق"} · Telethon: {"متصل" if self.telethon_connected else "غير متصل"}']
-        if not self.is_owner:
-            rows = [[b for b in row if b['callback_data'].startswith('chanflip:')] for row in rows]
-            rows = [row for row in rows if row]
         rows.append([{'text':'↩ الرئيسية', 'callback_data':'cmd_status'}])
         return '\n'.join(lines), {'inline_keyboard': rows}
 
@@ -2567,8 +2532,8 @@ class AboodControlBot:
 
         back = [{"text": "↩ الرئيسية", "callback_data": "cmd_status"}]
         if section == 'services':
-            rows = [[mk_svc_btn('JOCKER1M_1M'), mk_svc_btn('JOCKER5M'), mk_svc_btn('JOCKER15M')],
-                    [mk_svc_btn('FUTURE'), {'text':'🎛 دخول يدوي','callback_data':'manual_open'}], back]
+            rows = [[mk_svc_btn("CHESS"), mk_svc_btn("FUTURE")],
+                    [mk_svc_btn("JOCKER1M_1M"), mk_svc_btn("JOCKER15M")], [mk_svc_btn("JOCKER5M"), mk_svc_btn("SIGNALS")], back]
         elif section == 'reports':
             rows = [[{"text": f"📊 {svc_titles[cur_view]}", "callback_data": f"stats_view_{cur_view}"},
                      {"text": "🌐 الإحصائيات الشاملة", "callback_data": "stats_view_ALL"}],
@@ -2586,28 +2551,9 @@ class AboodControlBot:
                      {"text": "⚙ الحساب والمخاطر", "callback_data": "compact_control"}],
                     [{"text": "📊 التقارير والمحلل", "callback_data": "compact_reports"},
                      {"text": "🔧 إعدادات الخدمة", "callback_data": "compact_service"}]]
-        rows = [[b for b in row if self._visible_button(b)] for row in rows]
-        rows = [row for row in rows if row]
-        if self.is_owner and section is None:
-            rows.append([{'text':'👥 إدارة الأعضاء','callback_data':'member_admin'}])
         if section == 'service' and cur_view in self.JOKER_SOURCES:
             rows.insert(1, [{'text':'📋 لصق بطاقة فائتة','callback_data':f'jokerpaste:{cur_view}'}])
         return {"inline_keyboard": rows}
-
-    def _visible_button(self, button):
-        data = button.get('callback_data','')
-        return self._allowed_control(data) and data not in ('menu_analyzer','stats_publish')
-
-    def _allowed_control(self, data):
-        if not self.access_allowed:
-            return False
-        if data.startswith(('add_acc','set_demo_auth','set_live_auth','cfg_acc','select_acc','delete_acc','del_acc_','ui_open_acc_settings_','menu_delete','switch_engine','scope_')):
-            return False
-        if any(k in data.upper() for k in ('CHESS','SIGNALS','PULSE')):
-            return False
-        if not self.is_owner and (data.startswith(('chan:', 'set_jocker_chat', 'set_jocker1m_chat', 'set_sig_source')) or data in ('stats_publish','menu_analyzer','set_exploit_chat','jocker_analyze_period','jocker1m_analyze_period','future_analyze_period')):
-            return False
-        return True
 
     def _queue_future_signals(self, text, now=None, posted_at=None, *, schedule=True):
         now = now or datetime.now(tz=TZ_UTC3)
@@ -3489,7 +3435,7 @@ class AboodControlBot:
         url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
         for attempt in range(1, 4):
             form = aiohttp.FormData()
-            form.add_field("chat_id", str(self.chat_id))
+            form.add_field("chat_id", str(ADMIN_CHAT_ID))
             form.add_field("caption", caption[:1024])
             form.add_field("parse_mode", "HTML")
             form.add_field(
@@ -3506,7 +3452,7 @@ class AboodControlBot:
                         return True
                     log("TG_DOC_ERR", f"فشل إرسال الملف ({filename}): {res}")
             except Exception as e:
-                log("TG_DOC_WARN", f"محاولة {attempt} لإرسال الملف {filename} فشلت: {type(e).__name__}")
+                log("TG_DOC_WARN", f"محاولة {attempt} لإرسال الملف {filename} فشلت: {e}")
             await asyncio.sleep(0.6 * attempt)
         return False
 
@@ -3709,11 +3655,58 @@ class AboodControlBot:
             f"💡 <i>اختر الحساب ثم اضغط <b>«⚙️ إعداد الحساب»</b> للعودة للرئيسية وضبط خدماته وإعداداته.</i>"
         )
 
-    def build_accounts_keyboard(self):
-        return {'inline_keyboard': [[{'text':'🌐 تسجيل الدخول الرسمي','url':'https://m.pocketoption.com/en/login/'}],
-            [{'text':'🔒 معلومات ربط الحساب','callback_data':'account_link_info'}],
-            [{'text':'↔ وضع Demo / Live','callback_data':'toggle_account_mode'}],
-            [{'text':'↩ الرئيسية','callback_data':'cmd_status'}]]}
+    def build_accounts_keyboard(self) -> dict:
+        c_idx = max(0, min(self.config_account_idx, len(self.accounts) - 1))
+        sel_acc = self.accounts[c_idx]
+        cfg = sel_acc.get("cfg", {})
+        is_primary = (c_idx == self.active_account_idx)
+        acc_enabled = True if is_primary else bool(cfg.get("enabled", False))
+        acc_demo = self.is_demo_mode if is_primary else bool(cfg.get("is_demo", True))
+
+        rows = []
+        for idx, acc in enumerate(self.accounts):
+            a_cfg = acc.get("cfg", {})
+            st_ic = "🟢" if (idx == self.active_account_idx or a_cfg.get("enabled")) else "🔴"
+            sel_mark = "▶ " if idx == c_idx else ""
+            m_tag = "Demo" if (self.is_demo_mode if idx == self.active_account_idx else a_cfg.get("is_demo", True)) else "Live"
+            rows.append([{
+                "text": f"{sel_mark}{st_ic} {acc['name']} ({acc['uid']}) [{m_tag}]",
+                "callback_data": f"cfg_acc_pick_{idx}"
+            }])
+
+        rows.append([
+            {
+                "text": "👑 الحساب الرئيسي (نشط)" if is_primary else ("▶️ تشغيل هذا الحساب" if not acc_enabled else "⏹ إيقاف هذا الحساب"),
+                "callback_data": f"cfg_acc_toggle_run_{c_idx}"
+            },
+            {
+                "text": "⚙️ إعداد الحساب",
+                "callback_data": f"cfg_acc_setup_home_{c_idx}"
+            }
+        ])
+        rows.append([
+            {
+                "text": f"🎛 وضع الحساب: {'🧪 تجريبي' if acc_demo else '💵 حقيقي 🔥'}",
+                "callback_data": f"cfg_acc_toggle_mode_{c_idx}"
+            },
+            {
+                "text": "⭐ تعيين كحساب رئيسي",
+                "callback_data": f"select_acc_{c_idx}"
+            }
+        ])
+        rows.append([
+            {"text": "🔑 تحديث الديمو", "callback_data": "set_demo_auth"},
+            {"text": "🔥 تحديث الحقيقي", "callback_data": "set_live_auth"}
+        ])
+        rows.append([{"text": "🌐 تسجيل الدخول على موقع الوسيط", "url": "https://m.pocketoption.com/en/login/"}])
+        rows.append([
+            {"text": "➕ إضافة حساب جديد · ربط الجلسة", "callback_data": "add_account_start"},
+            {"text": "🗑️ حذف حساب", "callback_data": "menu_delete_account"}
+        ])
+        rows.append([
+            {"text": "🔙 رجوع للقائمة الرئيسية", "callback_data": "cmd_status"}
+        ])
+        return {"inline_keyboard": rows}
 
     def build_delete_accounts_keyboard(self) -> dict:
         rows = []
@@ -3745,13 +3738,6 @@ class AboodControlBot:
         acc = self.accounts[idx] if isinstance(idx, int) and 0 <= idx < len(self.accounts) else self.get_active_account()
         acc.setdefault("cfg", self._default_acc_settings())
         return acc
-
-    def _restrict_services(self):
-        for k in ('CHESS', 'SIGNALS', 'PULSE'):
-            self.svc_enabled[k] = False
-        self.bot_engine_mode = 'FUTURE'
-        if self.selected_service_view not in SERVICES:
-            self.selected_service_view = 'FUTURE'
 
     def _sync_global_from_selected_account(self):
         acc = self.get_active_account()
@@ -3785,7 +3771,6 @@ class AboodControlBot:
         self.limits_enabled = bool(cfg.get("limits_enabled", False))
         self.profit_limit = float(cfg.get("profit_limit", 50.0))
         self.loss_limit = float(cfg.get("loss_limit", 50.0))
-        self._restrict_services()
 
     def _update_selected_account_svc(self, svc_key: str, *, enabled: bool | None = None, amount: float | None = None, steps: int | None = None, mult: float | None = None):
         acc = self._get_target_cfg_account()
@@ -3814,16 +3799,62 @@ class AboodControlBot:
         on = bool(self.svc_enabled.get(svc_key, False) if acc is self.get_active_account() else sv.get(svc_key, False))
         return amt, steps, mult, on
 
-    def format_dashboard_text(self):
-        acc = self.get_active_account()
-        mode = 'Demo' if self.is_demo_mode else 'Live'
-        lines = ['🛡 <b>عبود تريدينج</b>', f"👤 {html.escape(acc['name'])} · {mode}",
-                 f"التداول: {'مفعّل' if self.is_running else 'متوقف'} · الوسيط: {'متصل' if self.authenticated else 'غير مصادق'}", '']
-        for k in SERVICES:
-            state = ('يدوي' if k == 'EXPLOITS' else 'مفعّل' if self.svc_enabled.get(k) else 'متوقف')
-            lines.append(f'{self.CHANNEL_LABELS[k]} · {state}')
-        return '\n'.join(lines)
+    def format_dashboard_text(self) -> str:
+        svc_titles = {
+            "CHESS": "♟ الشطرنج",
+            "FUTURE": "🗓️ المستقبلية",
+            "JOCKER5M": "🃏 Jocker5M", "JOCKER15M": "🃏 Jocker15M",
+            "EXPLOITS": "🕳️ الثغرات",
+        }
+        acc = self._get_target_cfg_account()
+        c_idx = max(0, min(getattr(self, "config_account_idx", self.active_account_idx), len(self.accounts) - 1))
+        is_primary = (c_idx == self.active_account_idx)
+        cfg = acc.get("cfg", {})
+        uid = str(acc["uid"])
+        safe_acc_name = html.escape(acc["name"])
 
+        acc_is_demo = self.is_demo_mode if is_primary else bool(cfg.get("is_demo", True))
+        acc_mode_str = "🧪 تجريبي (Demo)" if acc_is_demo else "💵 حقيقي (Live) 🔥"
+        bal_val = self.account_balance if is_primary else self.sub_ws_balances.get(uid)
+        bal_str = f"${format_money(bal_val)}" if bal_val is not None else "جاري الجلب..."
+        status_icon = "🟢 يعمل الآن" if self.is_running else "🔴 متوقف"
+        conn_icon = (
+            ("متصل مستقر ✅" if self.authenticated else "جاري الاتصال ⏳")
+            if is_primary
+            else ("متصل مستقر ✅" if self.sub_ws_auth.get(uid) else ("مفعّل للتداول المتعدد 🟢" if cfg.get("enabled") else "متوقف بالحساب 🔴"))
+        )
+
+        chess_amt, chess_stp, chess_mlt, chess_on = self._get_acc_svc_config_snapshot(acc, "CHESS")
+        fut_amt, fut_stp, fut_mlt, fut_on = self._get_acc_svc_config_snapshot(acc, "FUTURE")
+        joc_amt, joc_stp, joc_mlt, joc_on = self._get_acc_svc_config_snapshot(acc, "JOCKER15M")
+        j1m_amt, j1m_stp, j1m_mlt, j1m_on = self._get_acc_svc_config_snapshot(acc, "JOCKER1M_1M")
+        exp_amt, exp_stp, exp_mlt, exp_on = self._get_acc_svc_config_snapshot(acc, "EXPLOITS")
+
+        cur_view = self.selected_service_view if self.selected_service_view in svc_titles else "CHESS"
+        all_recs = self.daily_records + self.future_daily_records + self.jocker_daily_records + self.exploit_daily_records
+        all_w = sum(1 for r in all_recs if r["result"] == "WIN")
+        all_t = len(all_recs)
+        all_rate = (all_w / all_t * 100.0) if all_t > 0 else 0.0
+
+        return (
+            f"🛡️ <b>لوحة التحكم الرئيسية — عبود تريدينج</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"⚙️ <b>حالة البوت:</b> {status_icon} | 🌐 <b>السيرفر:</b> {conn_icon}\n"
+            f"👤 <b>الحساب الجاري إعداده:</b> <b>{safe_acc_name}</b> (<code>{uid}</code>)\n"
+            f"🎛 <b>الوضع:</b> {acc_mode_str} | 💰 <b>الرصيد:</b> <code>{bal_str}</code>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"♟ <b>الشطرنج</b> ({'🟢' if chess_on else '🔴'}): <code>${chess_amt:g}</code> | تدبيل: <code>{chess_stp}</code> | مضاعف: <code>×{chess_mlt:g}</code>\n"
+            f"🗓️ <b>المستقبلية</b> ({'🟢' if fut_on else '🔴'}): <code>${fut_amt:g}</code> | تدبيل: <code>{fut_stp}</code> | مضاعف: <code>×{fut_mlt:g}</code>\n"
+            f"🃏 <b>Jocker1M</b> ({ '🟢' if j1m_on else '🔴' }): <code>${j1m_amt:g}</code> | تدبيل: <code>{j1m_stp}</code> | مضاعف: <code>×{j1m_mlt:g}</code>\n"
+            f"🃏 <b>Jocker15M</b> ({'🟢' if joc_on else '🔴'}): <code>${joc_amt:g}</code> | تدبيل: <code>{joc_stp}</code> | مضاعف: <code>×{joc_mlt:g}</code>\n"
+            f"🎛 <b>الثغرات · دخول يدوي</b> | مبلغ ثابت: <code>${exp_amt:g}</code>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🎯 <b>الخدمة المفتوحة للضبط الآن:</b> <b>{svc_titles[cur_view]}</b>\n"
+            f"📊 <b>الإحصائيات العامة اليوم:</b> <code>{all_w}/{all_t}</code> ({all_rate:.1f}%)"
+        )
+
+    MANUAL_MINUTES = (1, 2, 3, 4, 5, 10, 15)
+    JOKER1M_LATE_WINDOW = 8.0
 
     PROFILE_NUMBERS = {
         'base_amount': (1, 1e8), 'sig_base_amount': (1, 1e8), 'future_base_amount': (1, 1e8),
@@ -3872,7 +3903,7 @@ class AboodControlBot:
 
     def _write_preferences(self):
         data = self._capture_preferences()
-        folder = os.path.dirname(os.path.abspath(self.preferences_file))
+        folder = os.path.dirname(os.path.abspath(PREFERENCES_FILE))
         temp = None
         try:
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=folder, delete=False) as f:
@@ -3880,7 +3911,7 @@ class AboodControlBot:
                 json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(temp, self.preferences_file)
+            os.replace(temp, PREFERENCES_FILE)
         finally:
             if temp and os.path.exists(temp):
                 os.unlink(temp)
@@ -3908,7 +3939,6 @@ class AboodControlBot:
             cfg[k] = opts[k]
         self.manual_panel = self.manual_amount_context = None
         self.awaiting_input = None
-        self._restrict_services()
         self.full_reset_to_scanning('إيقاف قبل تطبيق الإعدادات المستعادة')
         self._save_accounts_storage()
         self._save_bot_state()
@@ -3975,7 +4005,7 @@ class AboodControlBot:
         keyboard = [[{'text':'💾 حفظ وإرسال الملف','callback_data':'prefs_save'}],
                     [{'text':'↩ استعادة من ملف','callback_data':'prefs_restore'}],
                     [{'text':'الرئيسية','callback_data':'cmd_status'}]]
-        await self.tg_api('editMessageText', {'chat_id':self.chat_id,'message_id':msg_id,'parse_mode':'HTML',
+        await self.tg_api('editMessageText', {'chat_id':ADMIN_CHAT_ID,'message_id':msg_id,'parse_mode':'HTML',
              'text':'💾 <b>حفظ واستعادة الضبط</b>\n' + note, 'reply_markup':{'inline_keyboard':keyboard}})
 
     def _risk_note(self, key, text, interval=180):
@@ -4104,7 +4134,7 @@ class AboodControlBot:
 
     async def _show_manual(self, msg_id, **kwargs):
         text, keys = self._manual_view(msg_id, **kwargs)
-        await self.tg_api('editMessageText', {'chat_id': self.chat_id, 'message_id': msg_id, 'text': text,
+        await self.tg_api('editMessageText', {'chat_id': ADMIN_CHAT_ID, 'message_id': msg_id, 'text': text,
                                               'parse_mode': 'HTML', 'reply_markup': keys}, req_timeout=5, retries=1)
 
     async def _manual_callback(self, data, msg_id, cq_id):
@@ -4265,7 +4295,7 @@ class AboodControlBot:
         return None
 
     async def send_admin(self, text: str, reply_markup: dict = None):
-        payload = {"chat_id": self.chat_id, "text": text, "parse_mode": "HTML"}
+        payload = {"chat_id": ADMIN_CHAT_ID, "text": text, "parse_mode": "HTML"}
         if reply_markup:
             payload["reply_markup"] = reply_markup
         await self.tg_api("sendMessage", payload, req_timeout=15.0, retries=3)
@@ -4347,7 +4377,7 @@ class AboodControlBot:
     # معالجة رسائل القناة الخارجية الواردة (channel_post / forwarded)
     # ==========================================
     def _is_matching_signal_source(self, chat_obj: dict | None) -> bool:
-        if not self.svc_enabled.get("SIGNALS", False) or not chat_obj:
+        if not chat_obj:
             return False
         cid = str(chat_obj.get("id", ""))
         uname = str(chat_obj.get("username", "")).strip().lstrip("@").lower()
@@ -4448,9 +4478,6 @@ class AboodControlBot:
             return
         self._ingest_joker_post(text, post_chat.get('id'), post_chat.get('username'), c_post.get('message_id'), c_post.get('date'))
         self._ingest_future_post(text, post_chat.get('id'), post_chat.get('username'), c_post.get('date'))
-        for peer in tuple(self.member_peers.values()):
-            if peer.access_allowed:
-                peer._process_bot_channel_post(c_post)
         if self._is_matching_signal_source(post_chat):
             key = f"ch_{self._normalize_chat_id_key(post_chat.get('id'))}_{c_post.get('message_id')}"
             asyncio.create_task(self.process_incoming_external_signal(text, key))
@@ -4484,10 +4511,7 @@ class AboodControlBot:
                             log('TG_CHANNEL_ERR', type(exc).__name__)
                     else:
                         try:
-                            if self.member_dispatch:
-                                await self.member_dispatch(update, inbox)
-                            else:
-                                inbox.put_nowait(update)
+                            inbox.put_nowait(update)
                         except asyncio.QueueFull:
                             log('TG_CONTROL_BUSY', 'تجاوز تحديث إداري لأن طابور الإدارة ممتلئ')
         finally:
@@ -4504,16 +4528,10 @@ class AboodControlBot:
                     msg_id = cq["message"]["message_id"]
                     data = cq.get("data", "")
 
-                    if chat_id != str(self.chat_id) or str(cq.get("from", {}).get("id")) != str(self.chat_id):
+                    if chat_id != str(ADMIN_CHAT_ID) or str(cq.get("from", {}).get("id")) != str(ADMIN_CHAT_ID):
                         asyncio.create_task(self.tg_api("answerCallbackQuery", {"callback_query_id": cq["id"]}, req_timeout=10.0, retries=1))
                         continue
 
-                    if not self._allowed_control(data):
-                        await self.tg_api('answerCallbackQuery', {'callback_query_id':cq['id'],'text':'الخيار غير متاح.'}, retries=1)
-                        continue
-                    if data == 'account_link_info':
-                        await self.send_admin('سجّل الدخول في الموقع الرسمي فقط. ربط التداول يحتاج بيانات تفويض مصرح بها يثبتها المشغّل محليًا. لا ترسل كلمة مرور أو رمز تحقق أو جلسة في تيليجرام.', self.build_accounts_keyboard())
-                        continue
                     if data.startswith('manual:') or data in ('manual_open', 'select_svc_view_EXPLOITS'):
                         await self._manual_callback(data, msg_id, cq['id'])
                         continue
@@ -4549,14 +4567,14 @@ class AboodControlBot:
                             (self._joker_queue(service)).clear()
                         panel, keys = self._channels_panel()
                         asyncio.create_task(self.tg_api('answerCallbackQuery', {'callback_query_id':cq['id']}, retries=1))
-                        await self.tg_api('editMessageText', {'chat_id':self.chat_id,'message_id':msg_id,'text':panel,'parse_mode':'HTML','reply_markup':keys})
+                        await self.tg_api('editMessageText', {'chat_id':ADMIN_CHAT_ID,'message_id':msg_id,'text':panel,'parse_mode':'HTML','reply_markup':keys})
                         continue
                     if data == 'channels_menu' or data.startswith('chan:'):
                         self.awaiting_input = self._channel_input = None
                         asyncio.create_task(self.tg_api('answerCallbackQuery', {'callback_query_id': cq['id']}, req_timeout=4, retries=1))
                         if data == 'channels_menu':
                             panel, keys = self._channels_panel()
-                            await self.tg_api('editMessageText', {'chat_id':self.chat_id, 'message_id':msg_id, 'text':panel, 'parse_mode':'HTML', 'reply_markup':keys})
+                            await self.tg_api('editMessageText', {'chat_id':ADMIN_CHAT_ID, 'message_id':msg_id, 'text':panel, 'parse_mode':'HTML', 'reply_markup':keys})
                         else:
                             mode, _, service = data[5:].partition(':')
                             if (mode == 'out' and service in OUTPUT_CHANNEL_VARS) or (mode == 'in' and service in self.JOKER_SOURCES):
@@ -4578,7 +4596,7 @@ class AboodControlBot:
                             'compact_services': ('🧩 الخدمات', 'services'), 'compact_control': ('⚙ الحساب والمخاطر', 'control'),
                             'compact_reports': ('📊 التقارير والمحلل', 'reports'), 'compact_service': ('🔧 إعدادات الخدمة', 'service')
                         }[data]
-                        await self.tg_api('editMessageText', {'chat_id': self.chat_id, 'message_id': msg_id,
+                        await self.tg_api('editMessageText', {'chat_id': ADMIN_CHAT_ID, 'message_id': msg_id,
                             'text': '<b>' + label + '</b>\n\n' + self.format_dashboard_text(), 'parse_mode': 'HTML',
                             'reply_markup': self.build_main_keyboard(menu)})
                         continue
@@ -4590,7 +4608,7 @@ class AboodControlBot:
                             "show_alert": True
                         }, req_timeout=10.0, retries=1))
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_dashboard_text(),
                             "parse_mode": "HTML",
@@ -4666,7 +4684,7 @@ class AboodControlBot:
                         continue
                     elif data == "legacy_menu_pulse_settings":
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_pulse_settings_text(),
                             "parse_mode": "HTML",
@@ -4678,7 +4696,7 @@ class AboodControlBot:
                         nxt_lvl = levels[(levels.index(self.pulse_strength_level) + 1) % len(levels)] if self.pulse_strength_level in levels else "HIGH"
                         self.apply_pulse_strength_preset(nxt_lvl)
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_pulse_settings_text(),
                             "parse_mode": "HTML",
@@ -5027,7 +5045,7 @@ class AboodControlBot:
                         log("LIMITS", f"حالة الحدود (ربح/خسارة): {'مفعّل 🟢' if self.limits_enabled else 'متوقف 🔴'}")
                     elif data == "menu_limits":
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_limits_menu_text(),
                             "parse_mode": "HTML",
@@ -5042,7 +5060,7 @@ class AboodControlBot:
                             self.limit_start_balance = None
                         self._save_bot_state()
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_limits_menu_text(),
                             "parse_mode": "HTML",
@@ -5052,7 +5070,7 @@ class AboodControlBot:
                     elif data == "limits_reset_base":
                         self.capture_start_balance_on_run()
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_limits_menu_text(),
                             "parse_mode": "HTML",
@@ -5073,7 +5091,7 @@ class AboodControlBot:
                         continue
                     elif data == "menu_boost":
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_boost_menu_text(),
                             "parse_mode": "HTML",
@@ -5087,7 +5105,7 @@ class AboodControlBot:
                         if not self.boost_enabled:
                             self.reset_boost_state(reset_peak=False)
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_boost_menu_text(),
                             "parse_mode": "HTML",
@@ -5099,7 +5117,7 @@ class AboodControlBot:
                         if self.boost_mode == "CAPITAL" and self.account_balance is not None and self.peak_balance is None:
                             self.peak_balance = float(self.account_balance)
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_boost_menu_text(),
                             "parse_mode": "HTML",
@@ -5109,7 +5127,7 @@ class AboodControlBot:
                     elif data == "boost_reset_now":
                         self.reset_boost_state(reset_peak=True)
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_boost_menu_text(),
                             "parse_mode": "HTML",
@@ -5127,7 +5145,7 @@ class AboodControlBot:
                         log("IND_MASTER", f"حالة المؤشرات والفلاتر: {'مفعّل 🟢' if self.indicators_enabled else 'متوقف 🔴'}")
                     elif data == "menu_indicators":
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_indicators_menu_text(),
                             "parse_mode": "HTML",
@@ -5150,7 +5168,7 @@ class AboodControlBot:
                             self.ind_atr_enabled = not self.ind_atr_enabled
 
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_indicators_menu_text(),
                             "parse_mode": "HTML",
@@ -5203,18 +5221,18 @@ class AboodControlBot:
                             safe_acc_name = html.escape(acc["name"])
                             if not acc.get("has_dedicated_live"):
                                 await self.tg_api("editMessageText", {
-                                    "chat_id": self.chat_id,
+                                    "chat_id": ADMIN_CHAT_ID,
                                     "message_id": msg_id,
                                     "text": (
                                         f"⚠️ <b>تنبيه: الحساب الحقيقي غير مضبوط بعد!</b>\n"
                                         f"━━━━━━━━━━━━━━━━━━━━\n"
                                         f"👤 <b>الحساب:</b> {safe_acc_name} (<code>{acc['uid']}</code>)\n\n"
-                                        f"لأن جلسة الحساب الحقيقي منفصلة عن الديمو، اطلب من المشغّل ربط تفويض الحساب الحقيقي محليًا؛ لا ترسل بيانات الدخول أو الجلسة في تيليجرام."
+                                        f"لأن جلسة الحساب الحقيقي منفصلة عن الديمو، يرجى أولاً إضافة متغير <code>PO_LIVE_AUTH_FRAME</code> في Render أو الضغط على <b>🔥 تحديث جلسة الحقيقي</b> وإرسال رمز جلسة الحقيقي (<code>isDemo:0</code>)."
                                     ),
                                     "parse_mode": "HTML",
                                     "reply_markup": {
                                         "inline_keyboard": [
-                                            [{"text": "🔒 معلومات ربط الحساب", "callback_data": "account_link_info"}],
+                                            [{"text": "🔥 تحديث جلسة الحقيقي الآن", "callback_data": "set_live_auth"}],
                                             [{"text": "🔙 رجوع للقائمة الرئيسية", "callback_data": "cmd_status"}]
                                         ]
                                     }
@@ -5222,7 +5240,7 @@ class AboodControlBot:
                                 continue
 
                             await self.tg_api("editMessageText", {
-                                "chat_id": self.chat_id,
+                                "chat_id": ADMIN_CHAT_ID,
                                 "message_id": msg_id,
                                 "text": (
                                     f"⚠️ <b>تنبيه أمان — التحويل للحساب الحقيقي (Live)</b>\n"
@@ -5259,7 +5277,7 @@ class AboodControlBot:
                             await self.ws.close()
                     elif data == "menu_accounts":
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_accounts_menu_text(),
                             "parse_mode": "HTML",
@@ -5281,7 +5299,7 @@ class AboodControlBot:
                         if 0 <= idx < len(self.accounts):
                             self.config_account_idx = idx
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_accounts_menu_text(),
                             "parse_mode": "HTML",
@@ -5298,7 +5316,7 @@ class AboodControlBot:
                                 await self.send_admin("ℹ️ هذه النسخة تنفذ على الحساب النشط فقط. اختر الحساب من زر التبديل.")
                             self._save_accounts_storage()
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_accounts_menu_text(),
                             "parse_mode": "HTML",
@@ -5322,7 +5340,7 @@ class AboodControlBot:
                                         await self.ws.close()
                                 self._save_accounts_storage()
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_accounts_menu_text(),
                             "parse_mode": "HTML",
@@ -5336,7 +5354,7 @@ class AboodControlBot:
                             cfg["limits_enabled"] = not bool(cfg.get("limits_enabled", False))
                             self._save_accounts_storage()
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": self.format_accounts_menu_text(),
                             "parse_mode": "HTML",
@@ -5365,7 +5383,7 @@ class AboodControlBot:
                                 ]
                             }
                             await self.tg_api("editMessageText", {
-                                "chat_id": self.chat_id,
+                                "chat_id": ADMIN_CHAT_ID,
                                 "message_id": msg_id,
                                 "text": f"🧩 <b>الخدمات المفعّلة للحساب: {html.escape(acc['name'])}</b>",
                                 "parse_mode": "HTML",
@@ -5397,7 +5415,7 @@ class AboodControlBot:
                                 ]
                             }
                             await self.tg_api("editMessageText", {
-                                "chat_id": self.chat_id,
+                                "chat_id": ADMIN_CHAT_ID,
                                 "message_id": msg_id,
                                 "text": f"🧩 <b>الخدمات المفعّلة للحساب: {html.escape(acc['name'])}</b>",
                                 "parse_mode": "HTML",
@@ -5487,7 +5505,7 @@ class AboodControlBot:
                         continue
                     elif data == "menu_delete_account":
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": "🗑️ <b>اختر الحساب الذي تريد حذفه:</b>",
                             "parse_mode": "HTML",
@@ -5517,7 +5535,7 @@ class AboodControlBot:
                         acc = self.get_active_account()
                         safe_acc_name = html.escape(acc["name"])
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": (
                                 f"👤 <b>إدارة حسابات Pocket Option</b>\n"
@@ -5550,7 +5568,7 @@ class AboodControlBot:
                         continue
                     elif data == "menu_scope":
                         await self.tg_api("editMessageText", {
-                            "chat_id": self.chat_id,
+                            "chat_id": ADMIN_CHAT_ID,
                             "message_id": msg_id,
                             "text": "🔭 <b>اختر مستوى ونطاق المسح المطلوب:</b>",
                             "parse_mode": "HTML",
@@ -5591,7 +5609,7 @@ class AboodControlBot:
                         continue
 
                     await self.tg_api("editMessageText", {
-                        "chat_id": self.chat_id,
+                        "chat_id": ADMIN_CHAT_ID,
                         "message_id": msg_id,
                         "text": self.format_dashboard_text(),
                         "parse_mode": "HTML",
@@ -5604,9 +5622,7 @@ class AboodControlBot:
                     text = (msg.get("text") or msg.get("caption") or "").strip()
 
                     # 2) إذا وصلت رسالة من القناة المصدر أو مُوجّهة منها في الخاص
-                    if chat_id != str(self.chat_id) or str(msg.get("from", {}).get("id")) != str(self.chat_id):
-                        continue
-                    if not self.access_allowed:
+                    if chat_id != str(ADMIN_CHAT_ID) or str(msg.get("from", {}).get("id")) != str(ADMIN_CHAT_ID):
                         continue
                     if (self.awaiting_input or '').startswith(('JOKER_PASTE:', 'FIVE:')):
                         if text in ('/cancel','/start'):
@@ -6900,8 +6916,6 @@ class AboodControlBot:
         trade_source: str = "CHESS",
         duration_sec: int = TRADE_DURATION
     ):
-        if not self.access_allowed or trade_source not in SERVICES:
-            return False
         ws = self.ws
         if not ws or not self.authenticated or not self.is_running or self._connection_auth_frame != self.auth_frame:
             log("ORDER_SKIP", f"{trade_source} | {asset}: الاتصال أو المصادقة أو التداول غير جاهز")
@@ -6966,7 +6980,7 @@ class AboodControlBot:
             except asyncio.TimeoutError:
                 log("SUB_TIMEOUT", f"{trade_source} | {asset}: لم يُرسل الأمر")
                 return False
-        if not self.access_allowed or ws is not self.ws or not self.is_running or not self.authenticated or self._connection_auth_frame != self.auth_frame:
+        if ws is not self.ws or not self.is_running or not self.authenticated or self._connection_auth_frame != self.auth_frame:
             log("ORDER_SKIP", f"{trade_source} | {asset}: تغيّر الاتصال أو الحساب أثناء الاشتراك")
             return False
         if self.check_and_enforce_limits() or (not manual and not self.svc_enabled.get(trade_source, False)):
@@ -8526,9 +8540,6 @@ class AboodControlBot:
                         if not event.is_channel or self._is_output_channel(event.chat_id):
                             return
                         self._ingest_joker_post(txt, event.chat_id, None, event.id, event.message.date)
-                        for peer in tuple(self.member_peers.values()):
-                            if peer.access_allowed:
-                                peer._ingest_joker_post(txt, event.chat_id, None, event.id, event.message.date)
                         chat = event.chat
                         if chat is None:
                             chat = await asyncio.wait_for(event.get_chat(), 4)
@@ -8540,11 +8551,6 @@ class AboodControlBot:
                         if event.is_channel and getattr(chat, 'broadcast', False):
                             self._ingest_future_post(txt, cid, uname, posted_at)
                         self._ingest_joker_post(txt, cid, uname, event.id, posted_at)
-                        for peer in tuple(self.member_peers.values()):
-                            if peer.access_allowed:
-                                peer._ingest_joker_post(txt, cid, uname, event.id, posted_at)
-                                if getattr(chat, 'broadcast', False):
-                                    peer._ingest_future_post(txt, cid, uname, posted_at)
                         target_id = self.sig_source_chat_id.strip().replace("-100", "")
                         clean_cid = self._normalize_chat_id_key(cid)
                         target_user = self.sig_source_username.strip().lstrip("@").lower()
@@ -8604,11 +8610,7 @@ class AboodControlBot:
             floor = max(math.floor(self._joker_listener_since), time.time() - 120)
             for msg in reversed(messages):
                 if msg.date and msg.date.timestamp() >= floor and msg.raw_text:
-                    username = target if not target.lstrip('-').isdigit() else None
-                    self._ingest_joker_post(msg.raw_text, cid, username, msg.id, msg.date)
-                    for peer in tuple(self.member_peers.values()):
-                        if peer.access_allowed:
-                            peer._ingest_joker_post(msg.raw_text, cid, username, msg.id, msg.date)
+                    self._ingest_joker_post(msg.raw_text, cid, target if not target.lstrip('-').isdigit() else None, msg.id, msg.date)
         while True:
             for source, attr in self.JOKER_SOURCES.items():
                 try:
@@ -8711,30 +8713,23 @@ class AboodControlBot:
                 log('MARKET_TIMEOUT', 'لم تصل بيانات من المنصة ضمن المهلة؛ إعادة الاتصال')
                 raise
 
-    def _spawn_worker(self, coro):
-        task = asyncio.create_task(coro)
-        self.workers.add(task)
-        task.add_done_callback(self.workers.discard)
-        return task
-
     async def run(self):
         headers = {
             "Origin": "https://pocketoption.com",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         }
-        if self.is_owner:
-            await self.start_keepalive_web_server()
+        await self.start_keepalive_web_server()
 
         connector = aiohttp.TCPConnector(force_close=True)
         async with aiohttp.ClientSession(connector=connector) as http_session:
             self.http_session = http_session
             for source in OUTPUT_CHANNEL_VARS:
-                self._spawn_worker(self.channel_sender_worker(source))
-            if self.is_owner:
-                asyncio.create_task(self.telegram_polling_loop())
-                asyncio.create_task(self.telethon_channel_listener_loop())
-                asyncio.create_task(self.future_three_daily_watcher_loop())
-            self._spawn_worker(self.supervise_precision_entry())
+                asyncio.create_task(self.channel_sender_worker(source))
+            asyncio.create_task(self.telegram_polling_loop())
+            asyncio.create_task(self.telethon_channel_listener_loop())
+            asyncio.create_task(self.supervise_precision_entry())
+            asyncio.create_task(self.daily_midnight_stats_scheduler())
+            asyncio.create_task(self.future_three_daily_watcher_loop())
 
             asyncio.create_task(self.send_admin(self.format_dashboard_text(), self.build_main_keyboard()))
 
@@ -8832,186 +8827,9 @@ class AboodControlBot:
                 await asyncio.sleep(1.5)
 
 
-
-MEMBER_ROOT = Path(os.getenv('BOT_MEMBER_DATA_DIR', './member_data'))
-
-
-def valid_member_id(raw):
-    return bool(re.fullmatch(r'[1-9][0-9]{0,15}', str(raw)))
-
-
-def private_json(path, data):
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    temp = None
+if __name__ == "__main__":
+    bot = AboodControlBot()
     try:
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as stream:
-            temp = stream.name
-            json.dump(data, stream, ensure_ascii=False, allow_nan=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp, path)
-    finally:
-        if temp and os.path.exists(temp):
-            os.unlink(temp)
-
-
-class MemberHub:
-    def __init__(self, owner, root):
-        self.owner, self.root = owner, root
-        self.registry = root / 'members.json'
-        self.records = json.loads(self.registry.read_text()) if self.registry.exists() else {}
-        self.jobs, self.queues, self.attempts = {}, {}, OrderedDict()
-        owner.member_dispatch = self.dispatch
-
-    def persist(self, records):
-        private_json(self.registry, records)
-        self.records = records
-
-    async def notify(self, uid, text):
-        await self.owner.tg_api('sendMessage', {'chat_id':uid,'text':text}, req_timeout=5, retries=1)
-
-    async def stop(self, uid):
-        peer = self.owner.member_peers.pop(uid, None)
-        job_data = self.jobs.pop(uid, None)
-        self.queues.pop(uid, None)
-        if peer:
-            peer.access_allowed = peer.is_running = False
-            peer.manual_pending.clear()
-            tasks = list(peer.workers) + list(job_data or ())
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-    def start(self, uid):
-        if uid in self.queues:
-            return self.queues[uid]
-        folder = self.root / uid
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        peer = AboodControlBot(owner_id=uid, folder=folder)
-        for attr in (*self.owner.JOKER_SOURCES.values(), 'future_channel_id'):
-            setattr(peer, attr, getattr(self.owner, attr))
-        peer.http_session = self.owner.http_session
-        inbox = asyncio.Queue(maxsize=64)
-        self.queues[uid] = inbox
-        self.owner.member_peers[uid] = peer
-        self.jobs[uid] = (asyncio.create_task(peer.run()), asyncio.create_task(peer._telegram_control_worker(inbox)))
-        return inbox
-
-    async def dispatch(self, update, owner_queue):
-        mq = update.get('callback_query') or update.get('message') or {}
-        chat = (mq.get('message') or {}).get('chat', {}) if 'callback_query' in update else mq.get('chat', {})
-        uid = str((mq.get('from') or {}).get('id',''))
-        if not valid_member_id(uid) or str(chat.get('id')) != uid or chat.get('type') != 'private':
-            return
-        text = (mq.get('text') or '').strip()
-        if uid == self.owner.chat_id:
-            if mq.get('data') == 'member_admin' or text in ('/members', '/invite', '/revoke'):
-                await self.notify(uid, 'إدارة الأعضاء\n/invite ID — توليد مفتاح تفعيل صالح 24 ساعة\n/revoke ID — إلغاء الصلاحية وإيقاف الأوامر الجديدة\nيرتبط التفعيل بحساب Telegram، لا بالهاتف.')
-                return
-            if text.startswith(('/invite ', '/revoke ')):
-                cmd, _, target = text.partition(' ')
-                target = target.strip()
-                if not valid_member_id(target) or target == uid:
-                    await self.notify(uid, 'أرسل معرّف عضو رقميًا مختلفًا عن المدير.')
-                    return
-                await self.stop(target)
-                records = dict(self.records)
-                if cmd == '/invite':
-                    token = secrets.token_urlsafe(24)
-                    records[target] = {'digest': hashlib.sha256(token.encode()).hexdigest(), 'expires': time.time()+86400, 'active':False}
-                    self.persist(records)
-                    await self.notify(uid, f'أرسل لهذا العضو فقط: /activate {token}')
-                else:
-                    records.pop(target, None)
-                    self.persist(records)
-                    await self.notify(uid, 'أُلغيت الصلاحية. الصفقات التي وصلت للوسيط لا تُغلق تلقائيًا.')
-                return
-            owner_queue.put_nowait(update)
-            return
-        if text.startswith('/activate '):
-            record = self.records.get(uid, {})
-            if record.get('active'):
-                await self.notify(uid, 'الحساب مفعّل بالفعل. أرسل /start.')
-                return
-            now = time.monotonic()
-            if now - self.attempts.get(uid, -100) < 3:
-                return
-            self.attempts[uid] = now
-            if len(self.attempts)>1024:
-                self.attempts.popitem(last=False)
-            token = text.split(maxsplit=1)[1]
-            if len(token)>100 or time.time()>record.get('expires',0) or not hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), record.get('digest','')):
-                await self.notify(uid, 'المفتاح غير صالح لهذا الحساب أو انتهت مهلته.')
-                return
-            self.persist({**self.records, uid:{'active':True}})
-            self.start(uid)
-            await self.notify(uid, 'تم تفعيل عضويتك. أرسل /start. لا ترسل بيانات الدخول أو الجلسة في المحادثة.')
-            return
-        if not self.records.get(uid, {}).get('active'):
-            if text in ('/start','/menu'):
-                await self.notify(uid, 'هذا البوت للأعضاء المصرح لهم. اطلب من المدير مفتاحًا لحساب Telegram هذا.')
-            return
-        self.start(uid).put_nowait(update)
-
-    async def restore(self):
-        while not self.owner.http_session:
-            await asyncio.sleep(.05)
-        for uid, rec in self.records.items():
-            if valid_member_id(uid) and uid != self.owner.chat_id and rec.get('active'):
-                self.start(uid)
-
-
-def install_authorized_account(uid):
-    if not valid_member_id(uid) or uid == str(ADMIN_CHAT_ID):
-        raise SystemExit('Use an existing member Telegram ID.')
-    registry = MEMBER_ROOT / 'members.json'
-    if not registry.exists() or not json.loads(registry.read_text()).get(uid, {}).get('active'):
-        raise SystemExit('The member must activate first.')
-    folder = MEMBER_ROOT / uid
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    bot = AboodControlBot(owner_id=uid, folder=folder)
-    name = input('Account label: ').strip() or 'حساب التداول'
-    demo = getpass.getpass('Existing authorized Demo frame: ').strip()
-    live = getpass.getpass('Existing authorized Live frame (optional): ').strip()
-    d, l = parse_auth_frame(demo), parse_auth_frame(live) if live else None
-    uid_value = str((d or {}).get('uid', ''))
-    if not d or not d.get('session') or not valid_member_id(uid_value) or str(d.get('isDemo')) not in ('1','True'):
-        raise SystemExit('Invalid Demo frame.')
-    if live and (not l or not l.get('session') or str(l.get('uid')) != uid_value or str(l.get('isDemo')) not in ('0','False')):
-        raise SystemExit('Live frame must be for the same account and explicitly Live.')
-    paths = [Path(ACCOUNTS_FILE), *(p for p in MEMBER_ROOT.glob('*/accounts.json') if p.parent != folder)]
-    for path in paths:
-        if path.exists() and any(str(acc.get('uid')) == uid_value for acc in json.loads(path.read_text(encoding='utf-8')).get('accounts', [])):
-            raise SystemExit('This broker account is already assigned to another profile.')
-    try:
-        bot.register_captured_account(name, uid_value, d['session'], l['session'] if l else '', strict=True)
-    except ValueError:
-        raise SystemExit('This member already has a different broker account.')
-    except OSError:
-        raise SystemExit('Account not saved: check the data directory permissions.') from None
-    print('Account saved. Restart the bot. Trading starts stopped in Demo.')
-
-
-async def main():
-    if not valid_member_id(ADMIN_CHAT_ID):
-        raise SystemExit('Configure ADMIN_CHAT_ID before startup.')
-    owner = AboodControlBot()
-    hub = MemberHub(owner, MEMBER_ROOT)
-    restore = asyncio.create_task(hub.restore())
-    try:
-        await owner.run()
-    finally:
-        restore.cancel()
-        await asyncio.gather(restore, return_exceptions=True)
-        for uid in tuple(hub.jobs):
-            await hub.stop(uid)
-
-
-if __name__ == '__main__':
-    if len(sys.argv) == 3 and sys.argv[1] == '--link-member':
-        install_authorized_account(sys.argv[2])
-    else:
-        try:
-            asyncio.run(main())
-        except KeyboardInterrupt:
-            pass
+        asyncio.run(bot.run())
+    except KeyboardInterrupt:
+        log("STOP", "تم إيقاف البوت يدويًا.")
