@@ -8511,15 +8511,15 @@ class AboodControlBot:
                 'JOCKER5M': self.jocker5m_pending_queue, 'JOCKER5M_AI': self.jocker5ai_pending_queue}[source]
 
     def _joker_clock(self, source):
-        # The AI feed publishes UTC+11 clock times. Interpret them before converting
-        # the resulting instant for UTC+3 display and scheduling; do not shift twice.
-        if source == 'JOCKER5M_AI':
-            return timezone(timedelta(hours=11))
-        name = {'JOCKER1M_1M':'JOCKER1M', 'JOCKER15M':'JOCKER15M', 'JOCKER5M':'JOCKER5M'}[source]
+        name = {'JOCKER1M_1M':'JOCKER1M', 'JOCKER15M':'JOCKER15M', 'JOCKER5M':'JOCKER5M', 'JOCKER5M_AI':'JOCKER5M_AI'}[source]
+        # AI cards are four hours behind the bot's UTC+3 display clock.
+        # Convert from the source clock once, before both scheduling and display.
+        default_offset = '-1' if source == 'JOCKER5M_AI' else '3'
+        fallback = timezone(timedelta(hours=int(default_offset)))
         try:
-            return timezone(timedelta(hours=float(os.getenv(name + '_SOURCE_UTC_OFFSET', '3'))))
+            return timezone(timedelta(hours=float(os.getenv(name + '_SOURCE_UTC_OFFSET', default_offset))))
         except (ValueError, OverflowError):
-            return TZ_UTC3
+            return fallback
 
     async def _five_action(self, svc, action):
         p = self.FIVE_SERVICES[svc]
