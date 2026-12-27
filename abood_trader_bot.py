@@ -8511,7 +8511,11 @@ class AboodControlBot:
                 'JOCKER5M': self.jocker5m_pending_queue, 'JOCKER5M_AI': self.jocker5ai_pending_queue}[source]
 
     def _joker_clock(self, source):
-        name = {'JOCKER1M_1M':'JOCKER1M', 'JOCKER15M':'JOCKER15M', 'JOCKER5M':'JOCKER5M', 'JOCKER5M_AI':'JOCKER5M_AI'}[source]
+        # The AI feed publishes UTC+11 clock times. Interpret them before converting
+        # the resulting instant for UTC+3 display and scheduling; do not shift twice.
+        if source == 'JOCKER5M_AI':
+            return timezone(timedelta(hours=11))
+        name = {'JOCKER1M_1M':'JOCKER1M', 'JOCKER15M':'JOCKER15M', 'JOCKER5M':'JOCKER5M'}[source]
         try:
             return timezone(timedelta(hours=float(os.getenv(name + '_SOURCE_UTC_OFFSET', '3'))))
         except (ValueError, OverflowError):
