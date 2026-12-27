@@ -8964,8 +8964,525 @@ class AboodControlBot:
                 await asyncio.sleep(1.5)
 
 
+
+# ========================================================================
+# IND5: read-only signal publisher and paper results. No broker order API.
+# ========================================================================
+from pathlib import Path as _Ind5Path
+
+_IND5_PRESETS = {'مرن': (9, 21, 14, 20., 0.), 'متوسط': (9, 21, 14, 23., 0.),
+                 'صارم': (9, 21, 14, 28., 5.)}
+_IND5_RESULTS = {'WIN': '✅ ربح', 'LOSS': '❌ خسارة', 'DRAW': '➖ تعادل', 'UNKNOWN': '⚪ النتيجة غير متاحة'}
+
+
+def _ind5_ema(values, n):
+    acc = sum(values[:n]) / n
+    for x in values[n:]:
+        acc += 2 / (n + 1) * (x - acc)
+    return acc
+
+
+def _ind5_metrics(rows, fast, slow, n):
+    # rows are (open, high, low, close); Wilder smoothing for DMI and ADX.
+    closes = [r[3] for r in rows]
+    dx, pdi, mdi = [], 0., 0.
+    atr = plus = minus = 0.
+    for i, (a, b) in enumerate(zip(rows, rows[1:]), 1):
+        hi, lo, prev = b[1], b[2], a[3]
+        up, down = hi - a[1], a[2] - lo
+        tr = max(hi - lo, abs(hi - prev), abs(lo - prev))
+        p, m = (up if up > down and up > 0 else 0.), (down if down > up and down > 0 else 0.)
+        if i <= n:
+            atr, plus, minus = atr + tr, plus + p, minus + m
+        else:
+            atr, plus, minus = atr - atr/n + tr, plus - plus/n + p, minus - minus/n + m
+        if i >= n:
+            pdi, mdi = (100*plus/atr, 100*minus/atr) if atr else (0., 0.)
+            dx.append(100*abs(pdi-mdi)/(pdi+mdi) if pdi+mdi else 0.)
+    adx = sum(dx[:n])/n
+    for x in dx[n:]:
+        adx += (x-adx)/n
+    return _ind5_ema(closes, fast), _ind5_ema(closes, slow), adx, pdi, mdi
+
+
+class _Indicator5Publisher:
+    GRACE = 5
+    MIN_SAMPLE = 20
+
+    def __init__(self, bot, path=None):
+        self.bot = bot
+        self.path = _Ind5Path(path or os.getenv('INDICATOR5_STATE_FILE', 'indicator5_state.json'))
+        self.cfg = {'enabled': False, 'channel': '', 'mode': 'متوسط', 'fast': 9, 'slow': 21,
+                    'period': 14, 'adx': 23., 'gap': 0., 'retry': True}
+        self.stats, self.active, self.outbox = {}, None, []
+        try:
+            state = json.loads(self.path.read_text(encoding='utf-8'))
+            self.cfg.update(state['settings'])
+            self.stats, self.active, self.outbox = state['stats'], state.get('active'), state.get('outbox', [])
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, KeyError):
+            self.cfg['enabled'] = False
+            self.cfg['channel'] = ''
+            self.stats, self.active, self.outbox = {}, None, []
+            log('IND5', 'تعذّرت قراءة حالة الإشارات؛ الوحدة لا تبدأ النشر تلقائيًا')
+        self.feed, self.feed_key, self.candles, self.quotes, self.latest, self.subs = None, None, {}, {}, {}, {}
+        self.last_slot = -1
+        self.coverage = (0, 0, 0)
+        self.status = 'بانتظار بدء المسح'
+        self.publish_lock = asyncio.Lock()
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.path.parent, delete=False) as f:
+                tmp = f.name
+                json.dump({'settings':self.cfg, 'stats':self.stats, 'active':self.active,
+                           'outbox':self.outbox}, f, ensure_ascii=False, allow_nan=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
+
+    def reset_feed(self, ws):
+        if self.feed is not ws:
+            self.feed, self.subs = ws, {}
+        if ws is not None and self.bot.authenticated:
+            key = (self.bot.get_active_account().get('uid'), self.bot.is_demo_mode)
+            if self.feed_key != key:
+                self.feed_key = key
+                self.candles, self.quotes, self.latest = {}, {}, {}
+
+    def tick(self, asset, raw, value, received):
+        ts = normalize_ts(raw)
+        if not math.isfinite(ts) or not math.isfinite(value) or value <= 0:
+            return
+        # Mirror the broker clock convention already used by the base bot.
+        ts -= round((ts-received)/3600)*3600
+        if abs(ts-received) > self.GRACE:
+            return
+        slot = int(ts//60)*60
+        bars = self.candles.setdefault(asset, {})
+        # Don't treat a partly observed first minute as a full candle.
+        quote = (ts, value)
+        if ts-slot <= self.GRACE and received <= slot+self.GRACE:
+            firsts = self.quotes.setdefault(asset, {})
+            if slot not in firsts or ts < firsts[slot][0]:
+                firsts[slot] = quote
+            for old in tuple(firsts):
+                if old < slot-900:
+                    del firsts[old]
+        last = self.latest.get(asset, 0.)
+        self.latest[asset] = max(ts, last)
+        if slot not in bars:
+            bars[slot] = [value, value, value, value, ts-slot <= self.GRACE, ts, ts]
+            if len(bars) > 310:
+                del bars[min(bars)]
+        else:
+            row = bars[slot]
+            row[1], row[2] = max(row[1], value), min(row[2], value)
+            if ts < row[5]:
+                row[0], row[4], row[5] = value, ts-slot <= self.GRACE, ts
+            if ts >= row[6]:
+                row[3], row[6] = value, ts
+
+    def pick(self, slot, now, assets):
+        c = self.cfg
+        needed = max(c['slow']*2, c['period']*3, 45)
+        checked, matches = 0, []
+        for a in sorted(assets):
+            if now - self.latest.get(a, 0.) > 15:
+                continue
+            bars = self.candles.get(a, {})
+            rows = [bars.get(t) for t in range(slot-needed*60, slot, 60)]
+            if any(r is None or not r[4] or r[6] < t+45 for t,r in zip(range(slot-needed*60,slot,60),rows)):
+                continue
+            checked += 1
+            f, s, adx, p, m = _ind5_metrics([r[:4] for r in rows], c['fast'], c['slow'], c['period'])
+            d = 'CALL' if f > s and p > m else 'PUT' if f < s and p < m else None
+            if d and adx >= c['adx'] and abs(p-m) >= c['gap']:
+                matches.append((a,d,adx,abs(p-m)))
+        self.coverage = (len(assets), checked, len(matches))
+        return min(matches, key=lambda m: (-m[2],-m[3],m[0])) if matches else None
+
+    def numbers(self, asset=None):
+        rows = [self.stats.get(asset, {})] if asset else list(self.stats.values())
+        ks = ('first_win','retry_win','loss','draw','unknown')
+        return {k: sum(r.get(k,0) for r in rows) for k in ks}
+
+    def rates(self, asset=None, minimum=0):
+        s = self.numbers(asset)
+        w, r, loss, draw, unknown = s.values()
+        decided_first = w+r+loss+sum(row.get('first_loss_other',0) for row in
+                                     ([self.stats.get(asset,{})] if asset else self.stats.values()))
+        decided_final = w+r+loss
+        def ratio(x,n):
+            return f'{x/n:.1%} ({x}/{n})' if n and n >= minimum else f'بيانات غير كافية ({n})'
+        return f'أولي: {ratio(w,decided_first)} | نهائي: {ratio(w+r,decided_final)}', draw, unknown
+
+    def card(self, trade, checked, matches):
+        pair = trade['asset'].upper().replace('_OTC','-OTC')
+        stamp = lambda t: datetime.fromtimestamp(t, TZ_UTC3).strftime('%H:%M')
+        c = self.cfg
+        rates, _, _ = self.rates(trade['asset'], self.MIN_SAMPLE)
+        direction = '🟢 CALL ↑' if trade['direction']=='CALL' else '🔴 PUT ↓'
+        return (f'📡 <b>إشارة مؤشرات · محاكاة فقط</b>\n'
+                f'Pair: <code>{html.escape(pair)}</code>\nEntry: <code>{stamp(trade["entry"])}</code> [UTC+3]\n'
+                f'Expiry: 5 دقائق · الإغلاق <code>{stamp(trade["entry"]+300)}</code>\nAction: <b>{direction}</b>\n'
+                f'📊 EMA {c["fast"]}/{c["slow"]} + ADX/DMI({c["period"]})\n'
+                f'ADX: {trade["adx"]:.1f} · فرق DI: {trade["gap"]:.1f}\n'
+                f'التطابق: {matches}/{checked} من الأزواج الجاهزة\n'
+                f'سجل الزوج: {rates}')
+
+    async def send(self, channel, text, reply=None):
+        args = {'chat_id':channel, 'text':text, 'parse_mode':'HTML'}
+        if reply:
+            args['reply_parameters'] = {'message_id':reply, 'allow_sending_without_reply':True}
+        return await self.bot.tg_api('sendMessage', args, req_timeout=4, retries=1)
+
+    def quote(self, asset, slot):
+        return self.quotes.get(asset, {}).get(slot, (None,None))[1]
+
+    @staticmethod
+    def outcome(direction, entry, exit):
+        if entry is None or exit is None:
+            return 'UNKNOWN'
+        if entry == exit:
+            return 'DRAW'
+        return 'WIN' if (exit>entry) == (direction=='CALL') else 'LOSS'
+
+    def settle(self, now):
+        t = self.active
+        if not t or now < t['entry']+self.GRACE:
+            return
+        asset, start = t['asset'], t['entry']
+        same_feed = t.get('feed_key') == (list(self.feed_key) if self.feed_key is not None else None)
+        if 'opening' not in t:
+            t['opening'] = self.quote(asset,start) if same_feed else None
+            self.save()
+        opening = t['opening']
+        if now < start+300+self.GRACE:
+            return
+        if 'first' not in t:
+            close = self.quote(asset,start+300) if opening is not None and same_feed else None
+            t['first'] = self.outcome(t['direction'], opening, close)
+            t['first_close'] = close
+            self.save()
+        first = t['first']
+        retry = first=='LOSS' and t['retry']
+        if retry and now < start+600+self.GRACE:
+            return
+        close2 = self.quote(asset,start+600) if retry and same_feed else None
+        end = self.outcome(t['direction'],t['first_close'],close2) if retry else first
+        stat = self.stats.setdefault(asset,{})
+        key = ('retry_win' if retry else 'first_win') if end=='WIN' else end.lower()
+        stat[key] = stat.get(key,0)+1
+        if first=='LOSS' and end in ('DRAW','UNKNOWN'):
+            stat['first_loss_other'] = stat.get('first_loss_other',0)+1
+        def fx(x):
+            return repr(x) if x is not None else '—'
+        rates, _, _ = self.rates(asset)
+        message = (f'📋 <b>نتيجة المحاكاة · {html.escape(asset.upper().replace("_OTC","-OTC"))}</b>\n'
+                   f'الأولى: {_IND5_RESULTS[first]} · {fx(opening)} → {fx(t["first_close"])}')
+        if retry:
+            message += f'\nالتدبيلة ×2: {_IND5_RESULTS[end]} · {fx(t["first_close"])} → {fx(close2)}'
+        message += f'\nسجل الزوج: {rates}\nلا يُحتسب الربح المالي أو عائد الوسيط.'
+        self.outbox.append({'channel':t['channel'], 'parent':t['parent'], 'text':message})
+        self.active = None
+        self.status = 'اكتملت النتيجة؛ البحث متواصل'
+        self.save()
+
+    async def result_sender(self):
+        next_try = 0.
+        while True:
+            try:
+                if self.outbox and time.monotonic() >= next_try:
+                    item = self.outbox[0]
+                    res = await self.send(item['channel'],item['text'],item['parent'])
+                    if res and res.get('ok'):
+                        self.outbox.pop(0)
+                        self.save()
+                    else:
+                        error = (res or {}).get('error_code')
+                        if error in (400,403):
+                            # Move inaccessible destinations aside so they cannot block current results.
+                            self.outbox.pop(0)
+                            self.save()
+                            log('IND5', f'رفض تيليجرام نشر النتيجة ({error})')
+                        else:
+                            wait = (res or {}).get('parameters',{}).get('retry_after',15)
+                            next_try = time.monotonic()+max(5,int(wait))
+            except Exception as exc:
+                log('IND5', f'عامل النتائج: {type(exc).__name__}')
+                next_try = time.monotonic()+15
+            await asyncio.sleep(0.5)
+
+    def channel_conflict(self, channel):
+        b = self.bot
+        refs = [b.future_channel_id, b.sig_source_chat_id, '@'+b.sig_source_username.lstrip('@')]
+        refs.extend(getattr(b, a, '') for a in b.JOKER_SOURCES.values())
+        refs.extend(b.output_channels.values())
+        return any(b._normalize_chat_id_key(channel)==b._normalize_chat_id_key(r) for r in refs if r)
+
+    async def run(self):
+        b = self.bot
+        sender = asyncio.create_task(self.result_sender())
+        try:
+            while True:
+                try:
+                    now = time.time()
+                    self.reset_feed(b.ws)
+                    self.settle(now)
+                    slot = int(now//60)*60
+                    if not self.cfg['enabled'] or not self.cfg['channel']:
+                        self.status = 'متوقف / قناة غير مضبوطة'
+                    elif not b.authenticated or not b.ws:
+                        self.status = 'بانتظار تغذية أسعار المنصة'
+                    elif self.channel_conflict(self.cfg['channel']):
+                        self.status = 'قناة الإشارات تتداخل مع قناة تنفيذ أو نشر أخرى'
+                    elif self.active:
+                        self.status = 'تدبيلة محاكاة قيد القياس' if self.active.get('first')=='LOSS' else 'إشارة قيد القياس'
+                    elif self.outbox and self.outbox[0]['channel']==self.cfg['channel']:
+                        self.status = 'بانتظار تأكيد نشر النتيجة'
+                    elif now-slot <= 3 and slot != self.last_slot:
+                        best = self.pick(slot,now,b.open_assets)
+                        if best:
+                            self.last_slot = slot
+                            asset,direction,adx,gap = best
+                            async with self.publish_lock:
+                                if self.cfg['enabled'] and not self.active and time.time()-slot <= 4:
+                                    t = {'asset':asset,'direction':direction,'adx':adx,'gap':gap,'entry':slot+60,
+                                         'channel':self.cfg['channel'],'retry':self.cfg['retry'], 'feed_key':list(self.feed_key) if self.feed_key is not None else None}
+                                    res = await self.send(t['channel'],self.card(t,*self.coverage[1:]))
+                                    parent = (res or {}).get('result',{}).get('message_id')
+                                    if parent:
+                                        self.active = dict(t,parent=parent)
+                                        self.save()
+                                    else:
+                                        self.status = 'فشل تأكيد النشر؛ يُعاد البحث في الدقيقة التالية'
+                        else:
+                            self.status = 'لا تطابق صالح أو لم تكتمل بيانات الأسعار'
+                except Exception as exc:
+                    log('IND5',f'عامل المسح: {type(exc).__name__}')
+                    await asyncio.sleep(1)
+                await asyncio.sleep(0.4)
+        finally:
+            sender.cancel()
+            await asyncio.gather(sender,return_exceptions=True)
+
+    async def subscriptions(self, ws):
+        b = self.bot
+        while True:
+            try:
+                if b.ws is ws and b.authenticated and (self.cfg['enabled'] and self.cfg['channel'] or self.active):
+                    self.reset_feed(ws)
+                    assets = set(b.open_assets) if self.cfg['enabled'] else set()
+                    if self.active:
+                        assets.add(self.active['asset'])
+                    now = time.time()
+                    remaining = assets - b.subscribed_pairs
+                    eligible = (a for a in remaining if a not in self.subs or now-max(self.latest.get(a,0), self.subs[a])>90)
+                    asset = min(eligible,key=lambda a:(self.subs.get(a,0),a),default=None)
+                    if asset:
+                        already_subbed = asset in self.subs
+                        self.subs[asset] = now
+                        try:
+                            # Additional market-data subscriptions never change active_symbol or request index.
+                            await asyncio.wait_for(ws.send('42'+json.dumps(['subfor',asset])),3)
+                        except Exception:
+                            if not already_subbed:
+                                self.subs.pop(asset,None)
+                            raise
+            except Exception as exc:
+                log('IND5', f'اشتراك أسعار: {type(exc).__name__}')
+                await asyncio.sleep(2)
+            await asyncio.sleep(0.4)
+
+    def menu(self, detail=''):
+        c = self.cfg
+        rates, draw, unknown = self.rates()
+        total,ready,agree = self.coverage
+        text = (f'📊 <b>إشارات المؤشرات 5M · مستقلة عن التنفيذ</b>\n'
+                f'{self.status}\nالقناة: <code>{html.escape(c["channel"] or "غير مضبوطة")}</code>\n'
+                f'الضبط: {c["mode"]} · EMA {c["fast"]}/{c["slow"]} · DMI {c["period"]} · ADX≥{c["adx"]:g} · فرق DI≥{c["gap"]:g}\n'
+                f'آخر مسح: {total} مفتوح، {ready} جاهز، {agree} مطابق\n'
+                f'{rates}\nتعادل: {draw} · غير متاحة: {unknown}\n'
+                f'{detail}')
+        btn = lambda label,key: {'text':label,'callback_data':'ind5:'+key}
+        keys = [[btn('إيقاف' if c['enabled'] else 'تشغيل','toggle'), btn('تدبيلة ×2: '+('مفعّلة' if c['retry'] else 'متوقفة'),'retry')],
+                [btn('قناة الإشارات','channel'),btn('إعداد الأرقام','custom')],
+                [btn(k,'p'+str(i)) for i,k in enumerate(_IND5_PRESETS)],
+                [btn('إحصاءات الأزواج','stats'),btn('تحديث','open')],
+                [{'text':'↩ الرئيسية','callback_data':'cmd_status'}]]
+        return text, {'inline_keyboard':keys}
+
+    async def control(self, action):
+        note = ''
+        if action in ('channel','custom'):
+            command = ('<code>/ind5channel https://t.me/channelname</code> أو <code>/ind5channel -1001234567890</code>\n'
+                       'أضف البوت مشرفًا بصلاحية النشر. روابط الدعوة الخاصة تحتاج إلى معرّف القناة الرقمي.' if action=='channel' else
+                       '<code>/ind5set 9 21 14 23 0</code>\nالترتيب: EMA السريع، EMA البطيء، DMI، عتبة ADX، أقل فرق DI.')
+            await self.bot.send_admin(command)
+            return
+        if action=='stats':
+            rows = []
+            for asset in sorted(self.stats,key=lambda k:(-sum(self.numbers(k).values()),k)):
+                r,d,u = self.rates(asset)
+                rows.append(f'{html.escape(asset.upper().replace("_OTC","-OTC"))}: {r} · تعادل {d} / ناقص {u}')
+            for i in range(0,len(rows),25):
+                await self.bot.send_admin('📊 <b>سجل الأزواج</b>\n'+'\n'.join(rows[i:i+25]))
+            if not rows:
+                await self.bot.send_admin('لا توجد نتائج محاكاة مسجلة بعد.')
+            return
+        async with self.publish_lock:
+            if action=='toggle':
+                if not self.cfg['enabled'] and not self.cfg['channel']:
+                    note = '⚠️ اضبط قناة النشر أولًا.'
+                elif not self.cfg['enabled'] and self.channel_conflict(self.cfg['channel']):
+                    note = '⚠️ القناة متداخلة مع خدمة أخرى.'
+                else:
+                    self.cfg['enabled'] = not self.cfg['enabled']
+            elif action=='retry':
+                self.cfg['retry'] = not self.cfg['retry']
+            elif action in ('p0','p1','p2'):
+                mode = list(_IND5_PRESETS)[int(action[1:])]
+                self.set_values(mode,_IND5_PRESETS[mode])
+            self.save()
+        text, keys = self.menu(note)
+        await self.bot.send_admin(text,keys)
+
+    def set_values(self, mode, values):
+        f,s,n,adx,gap=values
+        if not (2<=f<s<=120 and 2<=n<=100 and 0<adx<=100 and 0<=gap<=100):
+            raise ValueError('out of range')
+        self.cfg.update(mode=mode,fast=f,slow=s,period=n,adx=adx,gap=gap)
+
+    async def command(self, text):
+        command, _, args = text.partition(' ')
+        args = args.strip()
+        async with self.publish_lock:
+            if command=='/ind5set':
+                try:
+                    a,b,c,d,e=args.split()
+                    self.set_values('مخصص',(int(a),int(b),int(c),float(d),float(e)))
+                except ValueError:
+                    await self.bot.send_admin('قيم غير صالحة. مثال: <code>/ind5set 9 21 14 23 0</code>')
+                    return
+            elif command=='/ind5channel':
+                if args.lower().startswith(('https://t.me/','http://t.me/','t.me/')):
+                    args = '@'+args.split('t.me/',1)[-1].strip('/') if 't.me/' in args else ''
+                if not re.fullmatch(r'(-100\d{5,16}|@[A-Za-z0-9_]{5,32})',args):
+                    await self.bot.send_admin('أرسل رابط قناة عامة أو المعرّف الرقمي لقناة خاصة.')
+                    return
+                chat = (await self.bot.tg_api('getChat',{'chat_id':args},req_timeout=4,retries=1) or {}).get('result',{})
+                channel = str(chat.get('id',''))
+                if chat.get('type')!='channel' or self.channel_conflict(channel) or self.channel_conflict(args) or (chat.get('username') and self.channel_conflict('@'+chat['username'])):
+                    await self.bot.send_admin('تعذر التحقق من القناة، أو أنها مستخدمة في خدمة أخرى. اختر قناة نشر مستقلة.')
+                    return
+                test = await self.send(channel,'✅ اختبار قناة إشارات المؤشرات · محاكاة فقط')
+                if not test or not test.get('ok'):
+                    await self.bot.send_admin('فشل اختبار النشر. أضف البوت مشرفًا بصلاحية النشر ثم أعد المحاولة.')
+                    return
+                self.cfg['channel'] = channel
+            self.save()
+        panel, keys = self.menu('✅ حُفظت الإعدادات.' if command!='/ind5' else '')
+        await self.bot.send_admin(panel,keys)
+
+
+class AboodIndicatorIntegratedBot(AboodControlBot):
+    """Integration adapter: keep the existing bot class and its execution methods unchanged."""
+    def __init__(self):
+        super().__init__()
+        self.ind5 = _Indicator5Publisher(self)
+
+    def build_main_keyboard(self, section=None):
+        keyboard = super().build_main_keyboard(section)
+        if section is None or section=='main':
+            keyboard['inline_keyboard'].append([{'text':'📊 إشارات المؤشرات 5M · نشر فقط','callback_data':'ind5:open'}])
+        return keyboard
+
+    def _is_output_channel(self, chat_id):
+        engine = getattr(self,'ind5',None)
+        return ((engine is not None and bool(engine.cfg['channel']) and
+                 self._normalize_chat_id_key(chat_id)==self._normalize_chat_id_key(engine.cfg['channel']))
+                or super()._is_output_channel(chat_id))
+
+    async def handle_payload(self, event_name, data):
+        if event_name=='updateStream' and isinstance(data,list):
+            e=self.ind5
+            e.reset_feed(self.ws)
+            now=time.time()
+            legacy=[]
+            # Keep streaming data for positions and candidates already managed by the legacy bot.
+            legacy_focus = {x.get('asset') for x in self.active_trades + self.locked_candidates}
+            for item in data:
+                if not isinstance(item,list) or len(item)<3:
+                    legacy.append(item)
+                    continue
+                asset=str(item[0])
+                if (e.cfg['enabled'] and e.cfg['channel']) or (e.active and asset==e.active['asset']):
+                    try:
+                        e.tick(asset,item[1],float(item[2]),now)
+                    except (ValueError,TypeError,OverflowError):
+                        pass
+                if asset not in e.subs or asset in self.subscribed_pairs or asset==self.active_symbol or asset in legacy_focus:
+                    legacy.append(item)
+            data=legacy
+        return await super().handle_payload(event_name,data)
+
+    async def scanner_rotation_loop(self, ws):
+        task=asyncio.create_task(self.ind5.subscriptions(ws))
+        try:
+            return await super().scanner_rotation_loop(ws)
+        finally:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+
+    async def _telegram_control_worker(self,inbox):
+        async def filtered_get():
+            while True:
+                u=await inbox.get()
+                cq=u.get('callback_query',{})
+                msg=u.get('message',{})
+                data=cq.get('data','')
+                text=(msg.get('text') or '').strip()
+                cmd=text.split(' ',1)[0]
+                if not data.startswith('ind5:') and cmd not in ('/ind5','/ind5channel','/ind5set'):
+                    return u
+                try:
+                    actor=cq if cq else msg
+                    target=cq.get('message') or msg
+                    if cq:
+                        asyncio.create_task(self.tg_api('answerCallbackQuery',{'callback_query_id':cq['id']},req_timeout=4,retries=1))
+                    if str(actor.get('from',{}).get('id'))!=str(ADMIN_CHAT_ID) or str(target.get('chat',{}).get('id'))!=str(ADMIN_CHAT_ID):
+                        continue
+                    if cq:
+                        await self.ind5.control(data[5:])
+                    else:
+                        await self.ind5.command(text)
+                except Exception as exc:
+                    log('IND5',f'إعدادات الإشارات: {type(exc).__name__}')
+                    await self.send_admin('تعذّر حفظ أو عرض إعدادات الإشارات. راجع سجل التشغيل وصلاحية مجلد الحالة.')
+                finally:
+                    inbox.task_done()
+        class Inbound:
+            get=staticmethod(filtered_get)
+            task_done=staticmethod(inbox.task_done)
+        await super()._telegram_control_worker(Inbound())
+
+    async def run(self):
+        task=asyncio.create_task(self.ind5.run())
+        try:
+            await super().run()
+        finally:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+
 if __name__ == "__main__":
-    bot = AboodControlBot()
+    bot = AboodIndicatorIntegratedBot()
     try:
         asyncio.run(bot.run())
     except KeyboardInterrupt:
