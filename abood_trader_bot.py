@@ -9008,6 +9008,9 @@ def _ind5_metrics(rows, fast, slow, n):
 class _Indicator5Publisher:
     GRACE = 5
     MIN_SAMPLE = 20
+    STREAM_MAX_LAG = 30
+    LIVE_BAR_MIN_SPAN = 5
+    HISTORY_EVENTS = frozenset({"history", "loadHistoryPeriod", "loadHistoryPeriodFast", "updateHistoryNew", "updateHistoryNewFast"})
 
     def __init__(self, bot, path=None):
         self.bot = bot
@@ -9028,6 +9031,7 @@ class _Indicator5Publisher:
             log('IND5', 'تعذّرت قراءة حالة الإشارات؛ الوحدة لا تبدأ النشر تلقائيًا')
         self.feed, self.feed_key, self.candles, self.quotes, self.latest, self.subs = None, None, {}, {}, {}, {}
         self.last_slot = -1
+        self.history_bars = {}
         self.coverage = (0, 0, 0)
         self.status = 'بانتظار بدء المسح'
         self.publish_lock = asyncio.Lock()
@@ -9054,7 +9058,7 @@ class _Indicator5Publisher:
             key = (self.bot.get_active_account().get('uid'), self.bot.is_demo_mode)
             if self.feed_key != key:
                 self.feed_key = key
-                self.candles, self.quotes, self.latest = {}, {}, {}
+                self.candles, self.quotes, self.latest, self.history_bars = {}, {}, {}, {}
 
     def tick(self, asset, raw, value, received):
         ts = normalize_ts(raw)
@@ -9062,13 +9066,13 @@ class _Indicator5Publisher:
             return
         # Mirror the broker clock convention already used by the base bot.
         ts -= round((ts-received)/3600)*3600
-        if abs(ts-received) > self.GRACE:
+        if ts > received + self.GRACE or received - ts > self.STREAM_MAX_LAG:
             return
         slot = int(ts//60)*60
         bars = self.candles.setdefault(asset, {})
-        # Don't treat a partly observed first minute as a full candle.
+        # Only live, timely ticks may settle a paper entry or exit.
         quote = (ts, value)
-        if ts-slot <= self.GRACE and received <= slot+self.GRACE:
+        if 0 <= ts-slot <= self.GRACE and slot <= received <= slot+self.GRACE and abs(ts-received) <= self.GRACE:
             firsts = self.quotes.setdefault(asset, {})
             if slot not in firsts or ts < firsts[slot][0]:
                 firsts[slot] = quote
@@ -9076,7 +9080,7 @@ class _Indicator5Publisher:
                 if old < slot-900:
                     del firsts[old]
         last = self.latest.get(asset, 0.)
-        self.latest[asset] = max(ts, last)
+        self.latest[asset] = max(min(ts, received), last)
         if slot not in bars:
             bars[slot] = [value, value, value, value, ts-slot <= self.GRACE, ts, ts]
             if len(bars) > 310:
@@ -9089,19 +9093,92 @@ class _Indicator5Publisher:
             if ts >= row[6]:
                 row[3], row[6] = value, ts
 
+    def ingest_history(self, event, data, received):
+        # Passively mirror only history with an explicit symbol. Never infer it
+        # from active_symbol, which the original scanner rotates independently.
+        if not isinstance(data, dict):
+            return
+        asset = data.get('asset') or data.get('symbol')
+        if not isinstance(asset, str) or asset not in self.bot.open_assets:
+            return
+        period = data.get('period')
+        if period is not None and str(period) != '60':
+            return
+        groups = [data.get('history'), data.get('candles')]
+        if not any(groups) and event in self.HISTORY_EVENTS:
+            groups.append(data.get('data'))
+        if not any(isinstance(g, list) and g for g in groups):
+            return
+        cutoff = int((received - 3)//60)*60
+        candidates = {}
+        ticks = {}
+        for group in groups:
+            if not isinstance(group, list):
+                continue
+            for row in group[-20000:]:
+                try:
+                    if isinstance(row, dict):
+                        ts = normalize_ts(row['time'])
+                        o, h, l, c = (float(row[k]) for k in ('open','high','low','close'))
+                    elif isinstance(row, list) and len(row) >= 5:
+                        ts = normalize_ts(row[0])
+                        o, c, h, l = map(float,row[1:5])
+                    elif isinstance(row, list) and len(row) == 2:
+                        ts, value = normalize_ts(row[0]), float(row[1])
+                        if not (math.isfinite(ts) and math.isfinite(value) and value > 0):
+                            continue
+                        slot = int((ts - self.bot.server_hour_shift)//60)*60
+                        if cutoff-310*60 <= slot < cutoff:
+                            ticks.setdefault(slot,[]).append((ts,value))
+                        continue
+                    else:
+                        continue
+                    if not all(math.isfinite(x) and x > 0 for x in (o,h,l,c)) or not (l <= min(o,c) <= max(o,c) <= h):
+                        continue
+                    slot = int((ts - self.bot.server_hour_shift)//60)*60
+                    if cutoff-310*60 <= slot < cutoff:
+                        candidates[slot] = (o,h,l,c)
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+        for slot, items in ticks.items():
+            if slot not in candidates and len(items) >= 2:
+                first, last = min(items), max(items)
+                if last[0]-first[0] >= self.LIVE_BAR_MIN_SPAN:
+                    prices = [v for _,v in items]
+                    candidates[slot] = (first[1],max(prices),min(prices),last[1])
+        if candidates:
+            bars = self.history_bars.setdefault(asset,{})
+            bars.update(candidates)
+            for slot in tuple(bars):
+                if slot < cutoff-310*60:
+                    del bars[slot]
+
+    def needed_bars(self):
+        c = self.cfg
+        return max(c['slow']*2, c['period']*3, 45)
+
     def pick(self, slot, now, assets):
         c = self.cfg
-        needed = max(c['slow']*2, c['period']*3, 45)
+        needed = self.needed_bars()
         checked, matches = 0, []
         for a in sorted(assets):
-            if now - self.latest.get(a, 0.) > 15:
+            if now - self.latest.get(a, 0.) > 20:
                 continue
-            bars = self.candles.get(a, {})
-            rows = [bars.get(t) for t in range(slot-needed*60, slot, 60)]
-            if any(r is None or not r[4] or r[6] < t+45 for t,r in zip(range(slot-needed*60,slot,60),rows)):
+            live = self.candles.get(a, {})
+            history = self.history_bars.get(a, {})
+            rows = []
+            for t in range(slot-needed*60, slot, 60):
+                if t in history:
+                    rows.append(history[t])
+                else:
+                    row = live.get(t)
+                    if row is None or row[6]-row[5] < self.LIVE_BAR_MIN_SPAN:
+                        break
+                    rows.append(row[:4])
+            if len(rows) != needed:
                 continue
             checked += 1
-            f, s, adx, p, m = _ind5_metrics([r[:4] for r in rows], c['fast'], c['slow'], c['period'])
+            f, s, adx, p, m = _ind5_metrics(rows, c['fast'], c['slow'], c['period'])
             d = 'CALL' if f > s and p > m else 'PUT' if f < s and p < m else None
             if d and adx >= c['adx'] and abs(p-m) >= c['gap']:
                 matches.append((a,d,adx,abs(p-m)))
@@ -9248,9 +9325,9 @@ class _Indicator5Publisher:
                     elif self.outbox and self.outbox[0]['channel']==self.cfg['channel']:
                         self.status = 'بانتظار تأكيد نشر النتيجة'
                     elif now-slot <= 3 and slot != self.last_slot:
+                        self.last_slot = slot
                         best = self.pick(slot,now,b.open_assets)
                         if best:
-                            self.last_slot = slot
                             asset,direction,adx,gap = best
                             async with self.publish_lock:
                                 if self.cfg['enabled'] and not self.active and time.time()-slot <= 4:
@@ -9264,7 +9341,8 @@ class _Indicator5Publisher:
                                     else:
                                         self.status = 'فشل تأكيد النشر؛ يُعاد البحث في الدقيقة التالية'
                         else:
-                            self.status = 'لا تطابق صالح أو لم تكتمل بيانات الأسعار'
+                            self.status = ('لم تكتمل بيانات الأسعار' if not self.coverage[1]
+                                           else 'الأسعار جاهزة؛ لا تطابق لشروط المؤشرات في آخر مسح')
                 except Exception as exc:
                     log('IND5',f'عامل المسح: {type(exc).__name__}')
                     await asyncio.sleep(1)
@@ -9305,10 +9383,15 @@ class _Indicator5Publisher:
         c = self.cfg
         rates, draw, unknown = self.rates()
         total,ready,agree = self.coverage
+        now = time.time()
+        opened = self.bot.open_assets
+        live = sum(now - self.latest.get(a, 0.) <= 20 for a in opened)
+        with_history = sum(bool(self.history_bars.get(a)) for a in opened)
         text = (f'📊 <b>إشارات المؤشرات 5M · مستقلة عن التنفيذ</b>\n'
                 f'{self.status}\nالقناة: <code>{html.escape(c["channel"] or "غير مضبوطة")}</code>\n'
                 f'الضبط: {c["mode"]} · EMA {c["fast"]}/{c["slow"]} · DMI {c["period"]} · ADX≥{c["adx"]:g} · فرق DI≥{c["gap"]:g}\n'
                 f'آخر مسح: {total} مفتوح، {ready} جاهز، {agree} مطابق\n'
+                f'الآن: {live} بتكات حديثة · {with_history} له سجل شموع · المطلوب {self.needed_bars()} شمعة متتالية\n'
                 f'{rates}\nتعادل: {draw} · غير متاحة: {unknown}\n'
                 f'{detail}')
         btn = lambda label,key: {'text':label,'callback_data':'ind5:'+key}
@@ -9411,8 +9494,11 @@ class AboodIndicatorIntegratedBot(AboodControlBot):
                 or super()._is_output_channel(chat_id))
 
     async def handle_payload(self, event_name, data):
+        e = self.ind5
+        if self.ws is not None and self.authenticated and e.cfg['enabled'] and e.cfg['channel'] and isinstance(data, dict):
+            e.reset_feed(self.ws)
+            e.ingest_history(event_name, data, time.time())
         if event_name=='updateStream' and isinstance(data,list):
-            e=self.ind5
             e.reset_feed(self.ws)
             now=time.time()
             legacy=[]
